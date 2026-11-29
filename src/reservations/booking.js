@@ -58,9 +58,17 @@ export class BookingService {
           return free;
         })();
       }
+      const free = [];
+      if (!firstOverlap) free.push(rooms[0]);
+      for (let i = 1; i < rooms.length; i++) {
+        if (!this.store.hasOverlap(rooms[i], stay)) {
+          free.push(rooms[i]);
+        }
+      }
+      return free;
     }
 
-    return rooms.filter(room => !this.store.hasOverlap(room, stay));
+    return [];
   }
 
   reserve(guest, room, stay) {

@@ -5,12 +5,29 @@
 
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from '../src/api.js';
+import { createServer, Stats, CountingReservationStore } from '../src/api.js';
+import { AvailabilityCache } from '../src/api-cache.js';
 import { Room } from '../src/rooms/index.js';
 import { InMemoryRoomCatalog } from '../src/rooms/internal/catalog.js';
 import { BookingService } from '../src/reservations/index.js';
 import { InMemoryReservationStore } from '../src/reservations/internal/store.js';
 import { EmailNotificationSender } from '../src/notifications/internal/email.js';
+
+class InMemoryKeyValueStore {
+  #values = new Map();
+
+  get(key) {
+    return this.#values.get(key) ?? null;
+  }
+
+  set(key, value) {
+    this.#values.set(key, value);
+  }
+
+  increment(key) {
+    this.#values.set(key, String(Number(this.#values.get(key) ?? '0') + 1));
+  }
+}
 
 function setupApp() {
   const catalog = new InMemoryRoomCatalog([
@@ -19,9 +36,12 @@ function setupApp() {
   ]);
   const store = new InMemoryReservationStore();
   const notifications = new EmailNotificationSender();
-  const service = new BookingService(catalog.all(), store, notifications);
-  const server = createServer(service, catalog);
-  return { server, service, store };
+  const stats = new Stats();
+  const countingStore = new CountingReservationStore(store, stats);
+  const service = new BookingService(catalog.all(), countingStore, notifications);
+  const cache = new AvailabilityCache(new InMemoryKeyValueStore());
+  const server = createServer(service, catalog, stats, cache);
+  return { server, service, store, stats, cache };
 }
 
 describe('Hotel Booking API', () => {
@@ -120,5 +140,68 @@ describe('Hotel Booking API', () => {
     assert.strictEqual(res2.status, 404);
     const err = await res2.json();
     assert.strictEqual(err.error, 'NotFound');
+  });
+
+  test('the second search is answered by the cache', async () => {
+    const app = setupApp();
+    const srv = app.server;
+    await new Promise(resolve => srv.listen(0, resolve));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const searchUrl = `${url}/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`;
+      const res1 = await fetch(searchUrl);
+      const first = await res1.text();
+
+      const res2 = await fetch(searchUrl);
+      const second = await res2.text();
+      assert.strictEqual(second, first);
+
+      const statsRes = await fetch(`${url}/stats`);
+      const statsJson = await statsRes.json();
+      assert.deepStrictEqual(statsJson, { searches: 2, databaseQueries: 2, cacheHits: 1, cacheMisses: 1 });
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+    }
+  });
+
+  test('a booking and a cancel make the next search fresh', async () => {
+    const app = setupApp();
+    const srv = app.server;
+    await new Promise(resolve => srv.listen(0, resolve));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const searchUrl = `${url}/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`;
+      const res1 = await fetch(searchUrl);
+      const rooms1 = await res1.json();
+      assert.strictEqual(rooms1.length, 2);
+
+      const mayaRes = await fetch(`${url}/reservations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guest: { name: 'Maya', email: 'maya@example.com' },
+          roomNumber: 'R7',
+          checkIn: '2026-11-12',
+          checkOut: '2026-11-14',
+        }),
+      });
+      assert.strictEqual(mayaRes.status, 201);
+
+      const res2 = await fetch(searchUrl);
+      const rooms2 = await res2.json();
+      assert.strictEqual(rooms2.length, 1);
+      assert.strictEqual(rooms2[0].number, 'R8');
+
+      const delRes = await fetch(`${url}/reservations/R101`, { method: 'DELETE' });
+      assert.strictEqual(delRes.status, 204);
+
+      const res3 = await fetch(searchUrl);
+      const rooms3 = await res3.json();
+      assert.strictEqual(rooms3.length, 2);
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+    }
   });
 });

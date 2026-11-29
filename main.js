@@ -8,7 +8,9 @@ import { BookingService, Guest, DateRange } from './src/reservations/index.js';
 import { InMemoryReservationStore } from './src/reservations/internal/store.js';
 import { PostgresReservationStore } from './src/reservations/internal/postgres_store.js';
 import { EmailNotificationSender } from './src/notifications/internal/email.js';
-import { createServer } from './src/api.js';
+import { createServer, Stats, CountingReservationStore } from './src/api.js';
+import { createClient } from 'redis';
+import { AvailabilityCache, RedisKeyValueStore } from './src/api-cache.js';
 
 const ROOMS = new InMemoryRoomCatalog([
   new Room('R7', 'Standard'),
@@ -84,9 +86,19 @@ async function startServer() {
     reservationStore = new PostgresReservationStore();
   }
 
+  let cache = null;
+  if (!useInMemory) {
+    const redis = await createClient({ socket: { host: 'localhost', port: Number(process.env.HOTEL_REDIS_PORT ?? 6379) } })
+      .on('error', error => console.error('Redis error:', error))
+      .connect();
+    cache = new AvailabilityCache(new RedisKeyValueStore(redis));
+  }
+
+  const stats = new Stats();
+  const countingStore = new CountingReservationStore(reservationStore, stats);
   const notifications = new EmailNotificationSender();
-  const service = new BookingService(roomCatalog, reservationStore, notifications);
-  const server = createServer(service, roomCatalog);
+  const service = new BookingService(roomCatalog, countingStore, notifications);
+  const server = createServer(service, roomCatalog, stats, cache);
 
   const PORT = Number(process.env.PORT || 5080);
   server.listen(PORT, () => {

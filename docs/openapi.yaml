@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: Hotel Booking API
   description: Public HTTP API for the hotel booking modular monolith.
-  version: 1.0.0
+  version: 1.1.0
 servers:
   - url: http://localhost:5080
     description: Local development server
@@ -18,6 +18,19 @@ paths:
             application/yaml:
               schema:
                 type: string
+
+  /stats:
+    get:
+      operationId: getStats
+      summary: What the searches cost since the app started
+      description: Four counters for measuring the search. They start at 0 when the app starts and count this running app only (each instance has its own). databaseQueries counts every question the reservation store sends to PostgreSQL.
+      responses:
+        "200":
+          description: The four counters.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Stats" }
+              example: { searches: 1000, databaseQueries: 2000, cacheHits: 0, cacheMisses: 0 }
 
   /rooms/availability:
     get:
@@ -175,3 +188,12 @@ components:
         error:
           type: string
           example: "InvalidDates"
+
+    Stats:
+      type: object
+      required: [searches, databaseQueries, cacheHits, cacheMisses]
+      properties:
+        searches: { type: integer, minimum: 0, description: Answers of GET /rooms/availability that reached the search. }
+        databaseQueries: { type: integer, minimum: 0, description: Questions the reservation store sent to PostgreSQL. }
+        cacheHits: { type: integer, minimum: 0, description: Searches answered from a copy in Redis. }
+        cacheMisses: { type: integer, minimum: 0, description: Searches that found no copy and asked PostgreSQL. }

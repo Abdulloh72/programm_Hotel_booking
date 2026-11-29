@@ -5,6 +5,62 @@ import path from 'node:path';
 import { DateRange, Guest } from './reservations/index.js';
 import { Room } from './rooms/index.js';
 
+// The four counters of GET /stats. Node.js runs one request's code at a time, so ++ is exact.
+export class Stats {
+  searches = 0;
+  databaseQueries = 0;
+  cacheHits = 0;
+  cacheMisses = 0;
+}
+
+// Passes every call on to the real store and counts it: each call is one question to the database.
+export class CountingReservationStore {
+  #store;
+  #stats;
+
+  constructor(store, stats) {
+    this.#store = store;
+    this.#stats = stats;
+  }
+
+  get count() {
+    this.#stats.databaseQueries++;
+    return this.#store.count;
+  }
+
+  hasOverlap(room, stay) {
+    this.#stats.databaseQueries++;
+    return this.#store.hasOverlap(room, stay);
+  }
+
+  save(reservation) {
+    this.#stats.databaseQueries++;
+    return this.#store.save(reservation);
+  }
+
+  find(id) {
+    this.#stats.databaseQueries++;
+    return this.#store.find(id);
+  }
+
+  cancel(id) {
+    if (typeof this.#store.cancel === 'function') {
+      this.#stats.databaseQueries++;
+      return this.#store.cancel(id);
+    }
+    const found = this.find(id);
+    if (found instanceof Promise) {
+      return found.then(r => (r ? r.cancel() : false));
+    }
+    return found ? found.cancel() : false;
+  }
+
+  countConfirmed(room, stay) {
+    this.#stats.databaseQueries++;
+    return this.#store.countConfirmed(room, stay);
+  }
+}
+
 function parseBody(req) {
   return new Promise((resolve, reject) => {
     let body = '';
@@ -30,13 +86,19 @@ function sendJson(res, statusCode, data) {
   res.end(json);
 }
 
-export function createServer(bookingService, roomCatalog) {
+export function createServer(bookingService, roomCatalog, stats = new Stats(), cache = null) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const pathname = url.pathname;
     const method = req.method;
 
     try {
+      // 0. GET /stats
+      if (method === 'GET' && pathname === '/stats') {
+        const { searches, databaseQueries, cacheHits, cacheMisses } = stats;
+        return sendJson(res, 200, { searches, databaseQueries, cacheHits, cacheMisses });
+      }
+
       // 1. GET /openapi.yaml
       if (method === 'GET' && (pathname === '/openapi.yaml' || pathname === '/openapi.yml')) {
         const specPath = path.resolve('docs/openapi.yaml');
@@ -67,11 +129,40 @@ export function createServer(bookingService, roomCatalog) {
           return sendJson(res, 400, { error: 'InvalidDates' });
         }
 
-        let freeRooms = await bookingService.findFreeRooms(stay);
+        if (stats) stats.searches++;
+
+        let allRooms = [];
+        if (roomCatalog && typeof roomCatalog.all === 'function') {
+          allRooms = await roomCatalog.all();
+        } else if (Array.isArray(bookingService.rooms)) {
+          allRooms = bookingService.rooms;
+        } else if (typeof bookingService.rooms?.all === 'function') {
+          allRooms = await bookingService.rooms.all();
+        }
+
+        let freeRooms;
+        if (cache) {
+          const key = await cache.key(checkInStr, checkOutStr);
+          const cached = await cache.get(key);
+          if (cached !== null && cached !== undefined) {
+            if (stats) stats.cacheHits++;
+            const numbers = cached.length ? cached.split(',') : [];
+            freeRooms = allRooms.filter(r => numbers.includes(r.number ?? r.id));
+          } else {
+            if (stats) stats.cacheMisses++;
+            freeRooms = await bookingService.findFreeRooms(stay);
+            const numbers = freeRooms.map(r => r.number ?? r.id).sort().join(',');
+            await cache.set(key, numbers);
+          }
+        } else {
+          freeRooms = await bookingService.findFreeRooms(stay);
+        }
 
         if (after) {
           freeRooms = freeRooms.filter(r => (r.number ?? r.id) > after);
         }
+
+        freeRooms.sort((a, b) => ((a.number ?? a.id) < (b.number ?? b.id) ? -1 : 1));
 
         if (limitStr) {
           const limit = parseInt(limitStr, 10);
@@ -124,6 +215,7 @@ export function createServer(bookingService, roomCatalog) {
         const result = await bookingService.reserve(guest, room, stay);
 
         if (result.outcome === 'Accepted') {
+          if (cache) await cache.invalidate();
           return sendJson(res, 201, {
             id: result.reservationId,
             status: 'Confirmed',
@@ -141,6 +233,7 @@ export function createServer(bookingService, roomCatalog) {
         const id = decodeURIComponent(deleteMatch[1]);
         const cancelled = await bookingService.cancel(id);
         if (cancelled) {
+          if (cache) await cache.invalidate();
           res.writeHead(204);
           return res.end();
         }

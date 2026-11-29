@@ -106,3 +106,18 @@ The check "Reservations uses only the public contracts of other modules" failed 
 4. **Checks & Verification:**
    - 15 total tests passing (11 domain + architecture tests, 4 HTTP API tests).
    - `--demo` and `--race` CLI flags still print the P06 outputs identically.
+
+---
+
+# P08 design notes
+
+## Cache-aside and invalidation
+- PostgreSQL remains the single source of truth for all bookings and rooms.
+- Redis keeps copies of search results for 30 seconds (TTL) using key `availability:v{version}:{checkIn}:{checkOut}`.
+- Booking and cancelling never read the cache.
+- On each successful booking (POST) or cancellation (DELETE), `availability:version` is incremented, immediately making stale cached results unreachable.
+
+## Proof
+- Tests: 17 green checks (8 domain behaviour + 3 architecture boundaries + 6 HTTP API & cache tests).
+- Measurements: 1,000 searches without cache send 2,000 queries to PostgreSQL; with Redis cache-aside, database queries drop to 2 (999 cache hits, 1 initial miss).
+- Stale result and fix: stale search avoided via versioned key invalidation on change; booking always validates directly against PostgreSQL.
