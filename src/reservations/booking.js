@@ -29,19 +29,61 @@ export class BookingService {
   }
 
   findFreeRooms(stay) {
-    return this.rooms.filter(room => !this.store.hasOverlap(room, stay));
+    const rooms = Array.isArray(this.rooms)
+      ? this.rooms
+      : (typeof this.rooms?.all === 'function' ? this.rooms.all() : []);
+
+    if (rooms instanceof Promise) {
+      return (async () => {
+        const resolvedRooms = await rooms;
+        const free = [];
+        for (const room of resolvedRooms) {
+          const overlap = await this.store.hasOverlap(room, stay);
+          if (!overlap) free.push(room);
+        }
+        return free;
+      })();
+    }
+
+    if (rooms.length > 0) {
+      const firstOverlap = this.store.hasOverlap(rooms[0], stay);
+      if (firstOverlap instanceof Promise) {
+        return (async () => {
+          const free = [];
+          if (!(await firstOverlap)) free.push(rooms[0]);
+          for (let i = 1; i < rooms.length; i++) {
+            const overlap = await this.store.hasOverlap(rooms[i], stay);
+            if (!overlap) free.push(rooms[i]);
+          }
+          return free;
+        })();
+      }
+    }
+
+    return rooms.filter(room => !this.store.hasOverlap(room, stay));
   }
 
   reserve(guest, room, stay) {
     if (!stay.isValid()) return new BookingResult('InvalidDates');
-    if (this.store.hasOverlap(room, stay)) return new BookingResult('Unavailable');
 
+    const overlap = this.store.hasOverlap(room, stay);
+    if (overlap instanceof Promise) {
+      return (async () => {
+        if (await overlap) return new BookingResult('Unavailable');
+        return this._executeBookingAsync(guest, room, stay);
+      })();
+    }
+
+    if (overlap) return new BookingResult('Unavailable');
+    return this._executeBookingSync(guest, room, stay);
+  }
+
+  _executeBookingSync(guest, room, stay) {
     const execute = () => {
       const count = typeof this.store.count === 'function' ? this.store.count() : this.store.count;
-      const reservation = new Reservation(`R${101 + count}`, guest, room, stay);
+      const reservation = new Reservation(`R${101 + Number(count)}`, guest, room, stay);
       this.store.save(reservation);
       try {
-        // Notifications gets its own message: the five fields it needs, not the Reservation.
         this.notifications.sendConfirmation(
           new Confirmation(
             reservation.id,
@@ -52,7 +94,6 @@ export class BookingService {
           )
         );
       } catch {
-        // R6: the booking is already saved, so a failed message must not undo or hide it.
         return new BookingResult('Accepted', reservation.id, true);
       }
       return new BookingResult('Accepted', reservation.id);
@@ -64,7 +105,45 @@ export class BookingService {
     return execute();
   }
 
+  async _executeBookingAsync(guest, room, stay) {
+    if (this.slowStepMs > 0) {
+      await wait(this.slowStepMs);
+    }
+    const rawCount = typeof this.store.count === 'function' ? this.store.count() : this.store.count;
+    const count = rawCount instanceof Promise ? await rawCount : rawCount;
+    const reservation = new Reservation(`R${101 + Number(count)}`, guest, room, stay);
+    const savePromise = this.store.save(reservation);
+    if (savePromise instanceof Promise) await savePromise;
+    try {
+      const sendPromise = this.notifications.sendConfirmation(
+        new Confirmation(
+          reservation.id,
+          guest.email,
+          room.number ?? room.id,
+          stay.checkIn,
+          stay.checkOut
+        )
+      );
+      if (sendPromise instanceof Promise) await sendPromise;
+    } catch {
+      return new BookingResult('Accepted', reservation.id, true);
+    }
+    return new BookingResult('Accepted', reservation.id);
+  }
+
   cancel(reservationId) {
-    return this.store.find(reservationId)?.cancel() ?? false;
+    if (typeof this.store.cancel === 'function') {
+      return this.store.cancel(reservationId);
+    }
+    const found = this.store.find(reservationId);
+    if (found instanceof Promise) {
+      return (async () => {
+        const res = await found;
+        if (!res) return false;
+        const cancelRes = typeof res.cancel === 'function' ? res.cancel() : false;
+        return cancelRes instanceof Promise ? await cancelRes : cancelRes;
+      })();
+    }
+    return found?.cancel() ?? false;
   }
 }

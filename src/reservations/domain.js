@@ -29,12 +29,12 @@ export const ReservationStatus = Object.freeze({
 });
 
 export class Reservation {
-  constructor(id, guest, room, stay) {
+  constructor(id, guest, room, stay, status = ReservationStatus.CONFIRMED) {
     this.id     = id;
     this.guest  = guest;
     this.room   = room;
     this.stay   = stay;
-    this.status = ReservationStatus.CONFIRMED;
+    this.status = status;
   }
 
   blocks(room, stay) {

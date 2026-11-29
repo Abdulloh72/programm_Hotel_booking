@@ -1,0 +1,177 @@
+openapi: 3.0.3
+info:
+  title: Hotel Booking API
+  description: Public HTTP API for the hotel booking modular monolith.
+  version: 1.0.0
+servers:
+  - url: http://localhost:5080
+    description: Local development server
+
+paths:
+  /openapi.yaml:
+    get:
+      summary: Download OpenAPI specification
+      responses:
+        '200':
+          description: OpenAPI document in YAML
+          content:
+            application/yaml:
+              schema:
+                type: string
+
+  /rooms/availability:
+    get:
+      summary: Find free rooms for a date range
+      parameters:
+        - name: checkIn
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+            example: "2026-11-12"
+        - name: checkOut
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+            example: "2026-11-14"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            example: 10
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: string
+            example: "R7"
+      responses:
+        '200':
+          description: List of available rooms
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Room'
+        '400':
+          description: Invalid date range (checkOut must be after checkIn)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /reservations:
+    post:
+      summary: Reserve a free room
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReservationRequest'
+      responses:
+        '201':
+          description: Booking confirmed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReservationResponse'
+        '400':
+          description: Invalid dates
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Room is unavailable (clash detected)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /reservations/{id}:
+    delete:
+      summary: Cancel a reservation
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "R101"
+      responses:
+        '204':
+          description: Reservation successfully cancelled
+        '404':
+          description: Reservation not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  schemas:
+    Room:
+      type: object
+      properties:
+        number:
+          type: string
+          example: "R7"
+        type:
+          type: string
+          example: "Standard"
+
+    ReservationRequest:
+      type: object
+      required:
+        - guest
+        - roomNumber
+        - checkIn
+        - checkOut
+      properties:
+        guest:
+          type: object
+          required:
+            - name
+            - email
+          properties:
+            name:
+              type: string
+              example: "Maya"
+            email:
+              type: string
+              format: email
+              example: "maya@example.com"
+        roomNumber:
+          type: string
+          example: "R7"
+        checkIn:
+          type: string
+          format: date
+          example: "2026-11-12"
+        checkOut:
+          type: string
+          format: date
+          example: "2026-11-14"
+
+    ReservationResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          example: "R101"
+        status:
+          type: string
+          example: "Confirmed"
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          example: "InvalidDates"

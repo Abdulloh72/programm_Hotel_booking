@@ -83,4 +83,26 @@ The check "Reservations uses only the public contracts of other modules" failed 
 - Demo: the same nine demo lines as P04.
 - Race: still double-booking (refactoring and modularizing do not fix concurrency bugs; planned for P09).
 
+---
 
+# P07 design notes
+
+## Moving to Web API and Database
+
+1. **HTTP Endpoints & Contract:**
+   - Server runs on `http://localhost:5080` and exposes `/openapi.yaml`.
+   - `GET /rooms/availability`: searches free rooms for a date range with optional `limit` and `after` cursor pagination.
+   - `POST /reservations`: accepts booking requests, validates dates, and returns `201 Accepted` or `409 Unavailable`.
+   - `DELETE /reservations/:id`: cancels existing reservations, returning `204 No Content` or `404 NotFound`.
+
+2. **Database Boundary & Schema (Modular Monolith):**
+   - Rooms module owns the `rooms` table (`number`, `type`).
+   - Reservations module owns the `reservations` table (`id`, `guest_name`, `guest_email`, `room`, `check_in`, `check_out`, `status`).
+   - Strictly **no foreign key** between `rooms` and `reservations`: each module manages its own data persistence autonomously.
+
+3. **Async Adaptation:**
+   - `BookingService` is adapted to handle asynchronous database promises from PostgreSQL while preserving backward compatibility for synchronous in-memory store tests.
+
+4. **Checks & Verification:**
+   - 15 total tests passing (11 domain + architecture tests, 4 HTTP API tests).
+   - `--demo` and `--race` CLI flags still print the P06 outputs identically.

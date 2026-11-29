@@ -6,7 +6,10 @@
   "main": "main.js",
   "scripts": {
     "start": "node main.js",
-    "race":  "node main.js --race",
-    "test":  "node --test test/*.test.js"
+    "race": "node main.js --race",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
   }
 }

@@ -1,11 +1,14 @@
-// main.js — P06 Hotel booking demo & wiring
+// main.js — P07 Hotel booking web app & wiring
 // main.js is the only application file allowed to import from internal/
 
 import { Room } from './src/rooms/index.js';
 import { InMemoryRoomCatalog } from './src/rooms/internal/catalog.js';
+import { PostgresRoomCatalog } from './src/rooms/internal/postgres_catalog.js';
 import { BookingService, Guest, DateRange } from './src/reservations/index.js';
 import { InMemoryReservationStore } from './src/reservations/internal/store.js';
+import { PostgresReservationStore } from './src/reservations/internal/postgres_store.js';
 import { EmailNotificationSender } from './src/notifications/internal/email.js';
+import { createServer } from './src/api.js';
 
 const ROOMS = new InMemoryRoomCatalog([
   new Room('R7', 'Standard'),
@@ -65,8 +68,36 @@ async function runRace() {
   console.log(confirmed > 1 ? 'Double booking!' : 'Faqat bitta mehmon R7 ga ega.');
 }
 
-if (process.argv.includes('--race')) {
+async function startServer() {
+  const useInMemory = process.argv.includes('--in-memory');
+  let roomCatalog;
+  let reservationStore;
+
+  if (useInMemory) {
+    roomCatalog = new InMemoryRoomCatalog([
+      new Room('R7', 'Standard'),
+      new Room('R8', 'Deluxe'),
+    ]);
+    reservationStore = new InMemoryReservationStore();
+  } else {
+    roomCatalog = new PostgresRoomCatalog();
+    reservationStore = new PostgresReservationStore();
+  }
+
+  const notifications = new EmailNotificationSender();
+  const service = new BookingService(roomCatalog, reservationStore, notifications);
+  const server = createServer(service, roomCatalog);
+
+  const PORT = Number(process.env.PORT || 5080);
+  server.listen(PORT, () => {
+    console.log(`Hotel booking app listening on http://localhost:${PORT}`);
+  });
+}
+
+if (process.argv.includes('--demo')) {
+  runDemo();
+} else if (process.argv.includes('--race')) {
   runRace();
 } else {
-  runDemo();
+  startServer();
 }
