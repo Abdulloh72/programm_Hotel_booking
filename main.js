@@ -8,6 +8,7 @@ import { BookingService, Guest, DateRange } from './src/reservations/index.js';
 import { InMemoryReservationStore } from './src/reservations/internal/store.js';
 import { PostgresReservationStore } from './src/reservations/internal/postgres_store.js';
 import { EmailNotificationSender } from './src/notifications/internal/email.js';
+import { ResilientNotificationSender } from './src/notifications/internal/resilient.js';
 import { createServer, Stats, CountingReservationStore } from './src/api.js';
 import { createClient } from 'redis';
 import { AvailabilityCache, RedisKeyValueStore } from './src/api-cache.js';
@@ -99,7 +100,13 @@ async function startServer() {
 
   const stats = new Stats();
   const countingStore = new CountingReservationStore(reservationStore, stats);
-  const notifications = new EmailNotificationSender();
+  const emailSender = new EmailNotificationSender({
+    fail: process.env.HOTEL_EMAIL_FAIL === 'true',
+    delayMs: Number(process.env.HOTEL_EMAIL_DELAY_MS || 0),
+  });
+  const notifications = new ResilientNotificationSender(emailSender, {
+    timeoutMs: Number(process.env.HOTEL_EMAIL_TIMEOUT_MS || 2000),
+  });
   const service = new BookingService(roomCatalog, countingStore, notifications, slowStepMs);
   const server = createServer(service, roomCatalog, stats, cache);
 

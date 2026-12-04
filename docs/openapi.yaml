@@ -181,6 +181,10 @@ components:
         status:
           type: string
           example: "Confirmed"
+        notificationFailed:
+          type: boolean
+          description: Present and true when the booking was saved, but sending the confirmation notification failed.
+          example: true
 
     ErrorResponse:
       type: object

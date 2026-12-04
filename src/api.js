@@ -221,10 +221,14 @@ export function createServer(bookingService, roomCatalog, stats = new Stats(), c
 
         if (result.outcome === 'Accepted') {
           if (cache) await cache.invalidate();
-          return sendJson(res, 201, {
+          const responseBody = {
             id: result.reservationId,
             status: 'Confirmed',
-          });
+          };
+          if (result.notificationFailed) {
+            responseBody.notificationFailed = true;
+          }
+          return sendJson(res, 201, responseBody);
         }
         if (result.outcome === 'Unavailable') {
           return sendJson(res, 409, { error: 'Unavailable' });

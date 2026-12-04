@@ -145,3 +145,22 @@ The check "Reservations uses only the public contracts of other modules" failed 
 ## Proof
 - Tests: 21 green checks (8 domain behaviour + 3 architecture boundaries + 7 HTTP API & cache/concurrency tests + 3 P09 concurrency & `23P01` tests).
 - CLI demos: `--demo` prints the same 9 lines; `--race` reports `Maya: Accepted R101`, `Omar: Unavailable`, and 1 confirmed booking.
+
+---
+
+# P10 design notes
+
+## Availability & Notification Resilience (S3)
+
+1. **Resilient Wrapper (`ResilientNotificationSender`):**
+   - Wraps any `INotificationSender` without changing `BookingService`'s dependency on the Notifications public contract (`sendConfirmation(confirmation)`).
+   - **Timeout guard:** aborts waiting if an external email provider stops answering (`timeoutMs`), preventing `POST /reservations` from hanging indefinitely.
+   - **Circuit breaker (`CLOSED` -> `OPEN` -> `HALF_OPEN`):** after consecutive failures reach `failureThreshold`, opens the circuit so subsequent bookings fail fast for `resetTimeoutMs` without waiting on timeouts.
+   - **Counting & retry queue:** increments `failed` for every undelivered confirmation and queues them in `pending` so `retryFailed()` can deliver them once the provider recovers.
+
+2. **Booking Preservation & Reporting:**
+   - `BookingService` preserves the booking (`Accepted` + saved in store) whenever synchronous or asynchronous confirmation delivery fails (`notificationFailed = true`).
+   - `POST /reservations` still returns `201 Created` (`status: 'Confirmed'`) and includes `notificationFailed: true` when delivery failed.
+
+## Proof
+- Tests: 25 green checks (8 domain behaviour + 3 architecture boundaries + 8 HTTP API tests + 3 P09 concurrency tests + 3 P10 S3 resilience tests).

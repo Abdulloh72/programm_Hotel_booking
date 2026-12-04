@@ -95,7 +95,7 @@ export class BookingService {
         return new BookingResult('Unavailable');
       }
       try {
-        this.notifications.sendConfirmation(
+        const sendPromise = this.notifications.sendConfirmation(
           new Confirmation(
             reservation.id,
             guest.email,
@@ -104,6 +104,12 @@ export class BookingService {
             stay.checkOut
           )
         );
+        if (sendPromise instanceof Promise) {
+          return sendPromise.then(
+            () => new BookingResult('Accepted', reservation.id),
+            () => new BookingResult('Accepted', reservation.id, true)
+          );
+        }
       } catch {
         return new BookingResult('Accepted', reservation.id, true);
       }
