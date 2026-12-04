@@ -88,19 +88,22 @@ async function startServer() {
 
   let cache = null;
   if (!useInMemory) {
-    const redis = await createClient({ socket: { host: 'localhost', port: Number(process.env.HOTEL_REDIS_PORT ?? 6379) } })
+    const redis = await createClient({ socket: { host: 'localhost', port: Number(process.env.HOTEL_REDIS_PORT ?? 6380) } })
       .on('error', error => console.error('Redis error:', error))
       .connect();
     cache = new AvailabilityCache(new RedisKeyValueStore(redis));
   }
 
+  const slowStepSeconds = Number(process.env.HOTEL_SLOW_STEP || 0);
+  const slowStepMs = slowStepSeconds * 1000;
+
   const stats = new Stats();
   const countingStore = new CountingReservationStore(reservationStore, stats);
   const notifications = new EmailNotificationSender();
-  const service = new BookingService(roomCatalog, countingStore, notifications);
+  const service = new BookingService(roomCatalog, countingStore, notifications, slowStepMs);
   const server = createServer(service, roomCatalog, stats, cache);
 
-  const PORT = Number(process.env.PORT || 5080);
+  const PORT = Number(process.env.HOTEL_PORT || process.env.PORT || 5080);
   server.listen(PORT, () => {
     console.log(`Hotel booking app listening on http://localhost:${PORT}`);
   });

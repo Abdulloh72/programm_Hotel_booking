@@ -29,7 +29,7 @@ class InMemoryKeyValueStore {
   }
 }
 
-function setupApp() {
+function setupApp(slowStepMs = 0) {
   const catalog = new InMemoryRoomCatalog([
     new Room('R7', 'Standard'),
     new Room('R8', 'Deluxe'),
@@ -38,7 +38,7 @@ function setupApp() {
   const notifications = new EmailNotificationSender();
   const stats = new Stats();
   const countingStore = new CountingReservationStore(store, stats);
-  const service = new BookingService(catalog.all(), countingStore, notifications);
+  const service = new BookingService(catalog.all(), countingStore, notifications, slowStepMs);
   const cache = new AvailabilityCache(new InMemoryKeyValueStore());
   const server = createServer(service, catalog, stats, cache);
   return { server, service, store, stats, cache };
@@ -200,6 +200,40 @@ describe('Hotel Booking API', () => {
       const res3 = await fetch(searchUrl);
       const rooms3 = await res3.json();
       assert.strictEqual(rooms3.length, 2);
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+    }
+  });
+
+  test('concurrent bookings for the same room: one 201, one 409', async () => {
+    const app = setupApp(50);
+    const srv = app.server;
+    await new Promise(resolve => srv.listen(0, resolve));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const book = (name, email) => fetch(`${url}/reservations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guest: { name, email },
+          roomNumber: 'R7',
+          checkIn: '2026-11-12',
+          checkOut: '2026-11-14',
+        }),
+      });
+
+      const [res1, res2] = await Promise.all([
+        book('Maya', 'maya@example.com'),
+        book('Omar', 'omar@example.com'),
+      ]);
+
+      const statuses = [res1.status, res2.status].sort((a, b) => a - b);
+      assert.deepStrictEqual(statuses, [201, 409]);
+
+      const searchRes = await fetch(`${url}/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`);
+      const freeRooms = await searchRes.json();
+      assert.deepStrictEqual(freeRooms.map(r => r.number), ['R8']);
     } finally {
       await new Promise(resolve => srv.close(resolve));
     }

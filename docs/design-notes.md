@@ -121,3 +121,27 @@ The check "Reservations uses only the public contracts of other modules" failed 
 - Tests: 17 green checks (8 domain behaviour + 3 architecture boundaries + 6 HTTP API & cache tests).
 - Measurements: 1,000 searches without cache send 2,000 queries to PostgreSQL; with Redis cache-aside, database queries drop to 2 (999 cache hits, 1 initial miss).
 - Stale result and fix: stale search avoided via versioned key invalidation on change; booking always validates directly against PostgreSQL.
+
+---
+
+# P09 design notes
+
+## Concurrency & Double-Booking Prevention (S2)
+
+1. **Sequence-based IDs:**
+   - Replaced `count + 101` with PostgreSQL sequence `reservation_ids` (`SELECT nextval('reservation_ids')`) so concurrent transactions never generate colliding reservation IDs.
+   - Added `HOTEL_SLOW_STEP` and `tools/race-http.js` to reproduce the check-then-act race window across single or multiple app instances (`http://localhost:5080` and `http://localhost:5081`).
+
+2. **Database-level Exclusion Constraint (`db/init.sql`):**
+   - Enabled `btree_gist` and added `CONSTRAINT no_overlapping_confirmed_bookings EXCLUDE USING gist (room WITH =, daterange(check_in, check_out, '[)') WITH &&) WHERE (status = 'Confirmed')`.
+   - Half-open interval `[)` allows back-to-back stays (check-out day equals next guest's check-in day), while `WHERE (status = 'Confirmed')` allows re-booking after cancellation.
+   - PostgreSQL enforces this atomically across all concurrent connections and app instances, rejecting the second overlapping insert with SQLSTATE `23P01`.
+
+3. **Store & Service Handling:**
+   - `PostgresReservationStore.save()` catches `23P01` (`exclusion_violation`) and returns `false` instead of failing with a 500 error.
+   - `InMemoryReservationStore.save()` performs the same overlap guard at write time before appending to `_rows`.
+   - `BookingService` treats `saved === false` as `Unavailable` (HTTP `409 Conflict`) and skips sending a confirmation notification.
+
+## Proof
+- Tests: 21 green checks (8 domain behaviour + 3 architecture boundaries + 7 HTTP API & cache/concurrency tests + 3 P09 concurrency & `23P01` tests).
+- CLI demos: `--demo` prints the same 9 lines; `--race` reports `Maya: Accepted R101`, `Omar: Unavailable`, and 1 confirmed booking.

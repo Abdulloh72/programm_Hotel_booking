@@ -4,6 +4,7 @@
 export class InMemoryReservationStore {
   constructor() {
     this._rows = [];
+    this._nextId = 101;
   }
 
   get count() {
@@ -12,12 +13,23 @@ export class InMemoryReservationStore {
     return fn;
   }
 
+  nextReservationId() {
+    return `R${this._nextId++}`;
+  }
+
   hasOverlap(room, stay) {
     return this._rows.some(row => row.blocks(room, stay));
   }
 
   save(reservation) {
+    if (
+      reservation.status === 'Confirmed' &&
+      this._rows.some(row => row.id !== reservation.id && row.blocks(reservation.room, reservation.stay))
+    ) {
+      return false;
+    }
     this._rows.push(reservation);
+    return true;
   }
 
   find(reservationId) {

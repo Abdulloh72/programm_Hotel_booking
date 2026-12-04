@@ -7,15 +7,15 @@ services:
       POSTGRES_USER: hotel
       POSTGRES_PASSWORD: hotel # for your laptop only
     ports:
-      - "5432:5432"
+      - "5435:5432"                  # 5435 avoids local Windows PostgreSQL on 5432
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro # runs once, on the first start
-      - hotel-data:/var/lib/postgresql/data
+      - hotel-data:/var/lib/postgresql
 
   cache:
     image: redis:8
     ports:
-      - "6379:6379"                  # P08: copies of search answers, nothing that must survive
+      - "6380:6379"                  # P08: copies of search answers, nothing that must survive (6380 avoids host 6379 clash)
 
 volumes:
   hotel-data:

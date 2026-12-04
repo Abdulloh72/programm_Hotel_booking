@@ -2,6 +2,9 @@
 -- Rooms owns the rooms table and Reservations owns the reservations table, so there is no foreign key
 -- between them: each module keeps its own data (L03).
 
+-- P09 Step 2: database-level guarantee against double bookings across concurrent transactions and instances.
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
 CREATE TABLE rooms (
     number text PRIMARY KEY,
     type text NOT NULL
@@ -15,8 +18,16 @@ CREATE TABLE reservations (
     check_in date NOT NULL,
     check_out date NOT NULL,
     status text NOT NULL CHECK (status IN ('Confirmed', 'Cancelled')),
-    CHECK (check_out > check_in)
+    CHECK (check_out > check_in),
+    CONSTRAINT no_overlapping_confirmed_bookings EXCLUDE USING gist (
+        room WITH =,
+        daterange(check_in, check_out, '[)') WITH &&
+    ) WHERE (status = 'Confirmed')
 );
+
+-- P09 Step 1: reservation ids come from here, not from counting the rows.
+-- nextval never returns the same number twice, even to two transactions running at the same moment.
+CREATE SEQUENCE reservation_ids START 101;
 
 INSERT INTO rooms (number, type) VALUES
     ('R7', 'Standard'),

@@ -88,9 +88,12 @@ export class BookingService {
 
   _executeBookingSync(guest, room, stay) {
     const execute = () => {
-      const count = typeof this.store.count === 'function' ? this.store.count() : this.store.count;
-      const reservation = new Reservation(`R${101 + Number(count)}`, guest, room, stay);
-      this.store.save(reservation);
+      const id = this.store.nextReservationId();
+      const reservation = new Reservation(id, guest, room, stay);
+      const saved = this.store.save(reservation);
+      if (saved === false) {
+        return new BookingResult('Unavailable');
+      }
       try {
         this.notifications.sendConfirmation(
           new Confirmation(
@@ -117,11 +120,14 @@ export class BookingService {
     if (this.slowStepMs > 0) {
       await wait(this.slowStepMs);
     }
-    const rawCount = typeof this.store.count === 'function' ? this.store.count() : this.store.count;
-    const count = rawCount instanceof Promise ? await rawCount : rawCount;
-    const reservation = new Reservation(`R${101 + Number(count)}`, guest, room, stay);
+    const rawId = this.store.nextReservationId();
+    const id = rawId instanceof Promise ? await rawId : rawId;
+    const reservation = new Reservation(id, guest, room, stay);
     const savePromise = this.store.save(reservation);
-    if (savePromise instanceof Promise) await savePromise;
+    const saved = savePromise instanceof Promise ? await savePromise : savePromise;
+    if (saved === false) {
+      return new BookingResult('Unavailable');
+    }
     try {
       const sendPromise = this.notifications.sendConfirmation(
         new Confirmation(

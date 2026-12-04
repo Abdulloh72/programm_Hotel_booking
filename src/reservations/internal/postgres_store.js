@@ -9,7 +9,7 @@ export class PostgresReservationStore {
     } else {
       this.pool = new pg.Pool(poolOrConfig || {
         host: process.env.PGHOST || 'localhost',
-        port: Number(process.env.PGPORT || 5432),
+        port: Number(process.env.HOTEL_DB_PORT || process.env.PGPORT || 5435),
         database: process.env.PGDATABASE || 'hotel',
         user: process.env.PGUSER || 'hotel',
         password: process.env.PGPASSWORD || 'hotel',
@@ -32,6 +32,12 @@ export class PostgresReservationStore {
     return res.rows.length > 0;
   }
 
+  async nextReservationId() {
+    // nextval never returns the same number twice, even across concurrent transactions.
+    const res = await this.pool.query("SELECT nextval('reservation_ids') AS id;");
+    return `R${res.rows[0].id}`;
+  }
+
   async save(reservation) {
     const query = `
       INSERT INTO reservations (id, guest_name, guest_email, room, check_in, check_out, status)
@@ -45,15 +51,24 @@ export class PostgresReservationStore {
         status = EXCLUDED.status;
     `;
     const roomNumber = reservation.room?.number ?? reservation.room?.id ?? reservation.room;
-    await this.pool.query(query, [
-      reservation.id,
-      reservation.guest.name,
-      reservation.guest.email,
-      roomNumber,
-      reservation.stay.checkIn,
-      reservation.stay.checkOut,
-      reservation.status ?? 'Confirmed',
-    ]);
+    try {
+      await this.pool.query(query, [
+        reservation.id,
+        reservation.guest.name,
+        reservation.guest.email,
+        roomNumber,
+        reservation.stay.checkIn,
+        reservation.stay.checkOut,
+        reservation.status ?? 'Confirmed',
+      ]);
+      return true;
+    } catch (err) {
+      // 23P01 = exclusion_violation (no_overlapping_confirmed_bookings)
+      if (err.code === '23P01') {
+        return false;
+      }
+      throw err;
+    }
   }
 
   async find(id) {

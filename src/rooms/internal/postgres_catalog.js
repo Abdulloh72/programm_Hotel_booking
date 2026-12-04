@@ -9,7 +9,7 @@ export class PostgresRoomCatalog {
     } else {
       this.pool = new pg.Pool(poolOrConfig || {
         host: process.env.PGHOST || 'localhost',
-        port: Number(process.env.PGPORT || 5432),
+        port: Number(process.env.HOTEL_DB_PORT || process.env.PGPORT || 5435),
         database: process.env.PGDATABASE || 'hotel',
         user: process.env.PGUSER || 'hotel',
         password: process.env.PGPASSWORD || 'hotel',
