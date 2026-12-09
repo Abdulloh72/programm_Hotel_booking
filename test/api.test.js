@@ -5,7 +5,11 @@
 
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import axios from 'axios';
 import { createServer, Stats, CountingReservationStore } from '../src/api.js';
+import { withBackoff } from '../src/api-retry.js';
+
+const client = axios.create({ validateStatus: () => true });
 import { AvailabilityCache } from '../src/api-cache.js';
 import { Room } from '../src/rooms/index.js';
 import { InMemoryRoomCatalog } from '../src/rooms/internal/catalog.js';
@@ -61,9 +65,9 @@ describe('Hotel Booking API', () => {
   });
 
   test('search 200: finds available rooms', async () => {
-    const res = await fetch(`${baseUrl}/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`);
+    const res = await client.get(`${baseUrl}/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`);
     assert.strictEqual(res.status, 200);
-    const rooms = await res.json();
+    const rooms = res.data;
     assert.strictEqual(rooms.length, 2);
     assert.deepStrictEqual(rooms.map(r => r.number), ['R7', 'R8']);
   });
@@ -75,13 +79,9 @@ describe('Hotel Booking API', () => {
       checkIn: '2026-11-12',
       checkOut: '2026-11-14',
     };
-    const res1 = await fetch(`${baseUrl}/reservations`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body1),
-    });
+    const res1 = await client.post(`${baseUrl}/reservations`, body1);
     assert.strictEqual(res1.status, 201);
-    const booking1 = await res1.json();
+    const booking1 = res1.data;
     assert.strictEqual(booking1.status, 'Confirmed');
     assert.strictEqual(booking1.id, 'R101');
 
@@ -92,21 +92,17 @@ describe('Hotel Booking API', () => {
       checkIn: '2026-11-13',
       checkOut: '2026-11-15',
     };
-    const res2 = await fetch(`${baseUrl}/reservations`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body2),
-    });
+    const res2 = await client.post(`${baseUrl}/reservations`, body2);
     assert.strictEqual(res2.status, 409);
-    const err = await res2.json();
+    const err = res2.data;
     assert.strictEqual(err.error, 'Unavailable');
   });
 
   test('wrong dates 400: checkOut must be after checkIn', async () => {
     // 1. GET with invalid dates
-    const resGet = await fetch(`${baseUrl}/rooms/availability?checkIn=2026-11-15&checkOut=2026-11-15`);
+    const resGet = await client.get(`${baseUrl}/rooms/availability?checkIn=2026-11-15&checkOut=2026-11-15`);
     assert.strictEqual(resGet.status, 400);
-    const errGet = await resGet.json();
+    const errGet = resGet.data;
     assert.strictEqual(errGet.error, 'InvalidDates');
 
     // 2. POST with invalid dates
@@ -116,29 +112,21 @@ describe('Hotel Booking API', () => {
       checkIn: '2026-11-15',
       checkOut: '2026-11-15',
     };
-    const resPost = await fetch(`${baseUrl}/reservations`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    const resPost = await client.post(`${baseUrl}/reservations`, body);
     assert.strictEqual(resPost.status, 400);
-    const errPost = await resPost.json();
+    const errPost = resPost.data;
     assert.strictEqual(errPost.error, 'InvalidDates');
   });
 
   test('cancel 204 then 404', async () => {
     // First cancel existing R101 from previous test
-    const res1 = await fetch(`${baseUrl}/reservations/R101`, {
-      method: 'DELETE',
-    });
+    const res1 = await client.delete(`${baseUrl}/reservations/R101`);
     assert.strictEqual(res1.status, 204);
 
     // Cancel again -> 404
-    const res2 = await fetch(`${baseUrl}/reservations/R101`, {
-      method: 'DELETE',
-    });
+    const res2 = await client.delete(`${baseUrl}/reservations/R101`);
     assert.strictEqual(res2.status, 404);
-    const err = await res2.json();
+    const err = res2.data;
     assert.strictEqual(err.error, 'NotFound');
   });
 
@@ -150,15 +138,15 @@ describe('Hotel Booking API', () => {
 
     try {
       const searchUrl = `${url}/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`;
-      const res1 = await fetch(searchUrl);
-      const first = await res1.text();
+      const res1 = await client.get(searchUrl);
+      const first = res1.data;
 
-      const res2 = await fetch(searchUrl);
-      const second = await res2.text();
-      assert.strictEqual(second, first);
+      const res2 = await client.get(searchUrl);
+      const second = res2.data;
+      assert.deepStrictEqual(second, first);
 
-      const statsRes = await fetch(`${url}/stats`);
-      const statsJson = await statsRes.json();
+      const statsRes = await client.get(`${url}/stats`);
+      const statsJson = statsRes.data;
       assert.deepStrictEqual(statsJson, { searches: 2, databaseQueries: 2, cacheHits: 1, cacheMisses: 1 });
     } finally {
       await new Promise(resolve => srv.close(resolve));
@@ -173,32 +161,28 @@ describe('Hotel Booking API', () => {
 
     try {
       const searchUrl = `${url}/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`;
-      const res1 = await fetch(searchUrl);
-      const rooms1 = await res1.json();
+      const res1 = await client.get(searchUrl);
+      const rooms1 = res1.data;
       assert.strictEqual(rooms1.length, 2);
 
-      const mayaRes = await fetch(`${url}/reservations`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          guest: { name: 'Maya', email: 'maya@example.com' },
-          roomNumber: 'R7',
-          checkIn: '2026-11-12',
-          checkOut: '2026-11-14',
-        }),
+      const mayaRes = await client.post(`${url}/reservations`, {
+        guest: { name: 'Maya', email: 'maya@example.com' },
+        roomNumber: 'R7',
+        checkIn: '2026-11-12',
+        checkOut: '2026-11-14',
       });
       assert.strictEqual(mayaRes.status, 201);
 
-      const res2 = await fetch(searchUrl);
-      const rooms2 = await res2.json();
+      const res2 = await client.get(searchUrl);
+      const rooms2 = res2.data;
       assert.strictEqual(rooms2.length, 1);
       assert.strictEqual(rooms2[0].number, 'R8');
 
-      const delRes = await fetch(`${url}/reservations/R101`, { method: 'DELETE' });
+      const delRes = await client.delete(`${url}/reservations/R101`);
       assert.strictEqual(delRes.status, 204);
 
-      const res3 = await fetch(searchUrl);
-      const rooms3 = await res3.json();
+      const res3 = await client.get(searchUrl);
+      const rooms3 = res3.data;
       assert.strictEqual(rooms3.length, 2);
     } finally {
       await new Promise(resolve => srv.close(resolve));
@@ -212,15 +196,11 @@ describe('Hotel Booking API', () => {
     const url = `http://127.0.0.1:${srv.address().port}`;
 
     try {
-      const book = (name, email) => fetch(`${url}/reservations`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          guest: { name, email },
-          roomNumber: 'R7',
-          checkIn: '2026-11-12',
-          checkOut: '2026-11-14',
-        }),
+      const book = (name, email) => client.post(`${url}/reservations`, {
+        guest: { name, email },
+        roomNumber: 'R7',
+        checkIn: '2026-11-12',
+        checkOut: '2026-11-14',
       });
 
       const [res1, res2] = await Promise.all([
@@ -231,8 +211,8 @@ describe('Hotel Booking API', () => {
       const statuses = [res1.status, res2.status].sort((a, b) => a - b);
       assert.deepStrictEqual(statuses, [201, 409]);
 
-      const searchRes = await fetch(`${url}/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`);
-      const freeRooms = await searchRes.json();
+      const searchRes = await client.get(`${url}/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`);
+      const freeRooms = searchRes.data;
       assert.deepStrictEqual(freeRooms.map(r => r.number), ['R8']);
     } finally {
       await new Promise(resolve => srv.close(resolve));
@@ -250,29 +230,164 @@ describe('Hotel Booking API', () => {
     const url = `http://127.0.0.1:${srv.address().port}`;
 
     try {
-      const res = await fetch(`${url}/reservations`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          guest: { name: 'Maya', email: 'maya@example.com' },
-          roomNumber: 'R7',
-          checkIn: '2026-11-12',
-          checkOut: '2026-11-14',
-        }),
+      const res = await client.post(`${url}/reservations`, {
+        guest: { name: 'Maya', email: 'maya@example.com' },
+        roomNumber: 'R7',
+        checkIn: '2026-11-12',
+        checkOut: '2026-11-14',
       });
 
       assert.strictEqual(res.status, 201);
-      const body = await res.json();
+      const body = res.data;
       assert.strictEqual(body.id, 'R101');
       assert.strictEqual(body.status, 'Confirmed');
       assert.strictEqual(body.notificationFailed, true);
       assert.strictEqual(failingSender.failed, 1);
 
-      const searchRes = await fetch(`${url}/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`);
-      const freeRooms = await searchRes.json();
+      const searchRes = await client.get(`${url}/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`);
+      const freeRooms = searchRes.data;
       assert.deepStrictEqual(freeRooms.map(r => r.number), ['R8']);
     } finally {
       await new Promise(resolve => srv.close(resolve));
     }
+  });
+
+  test('P11 Step 1: the same key twice makes one booking and returns the same id', async () => {
+    const app = setupApp();
+    const srv = app.server;
+    await new Promise(resolve => srv.listen(0, resolve));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const body = {
+        guest: { name: 'Maya', email: 'maya@example.com' },
+        roomNumber: 'R7',
+        checkIn: '2026-11-12',
+        checkOut: '2026-11-14',
+      };
+      const headers = { 'Idempotency-Key': 'k-7f3a' };
+
+      const first = await client.post(`${url}/reservations`, body, { headers });
+      const retry = await client.post(`${url}/reservations`, body, { headers });
+
+      assert.strictEqual(first.status, 201);
+      assert.strictEqual(retry.status, 201);
+      assert.deepStrictEqual(retry.data, first.data);
+      assert.strictEqual(app.store.count(), 1, 'the retry did not book again');
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+    }
+  });
+
+  test('P11 Step 5: reusing a key for a different room returns 422', async () => {
+    const app = setupApp();
+    const srv = app.server;
+    await new Promise(resolve => srv.listen(0, resolve));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const mayaR7 = {
+        guest: { name: 'Maya', email: 'maya@example.com' },
+        roomNumber: 'R7',
+        checkIn: '2026-11-12',
+        checkOut: '2026-11-14',
+      };
+      const mayaR8 = {
+        ...mayaR7,
+        roomNumber: 'R8',
+      };
+      const headers = { 'Idempotency-Key': 'k-7f3a' };
+
+      const first = await client.post(`${url}/reservations`, mayaR7, { headers });
+      const reused = await client.post(`${url}/reservations`, mayaR8, { headers });
+
+      assert.strictEqual(first.status, 201);
+      assert.strictEqual(reused.status, 422);
+      assert.ok(reused.headers['content-type'].includes('application/problem+json'));
+      assert.deepStrictEqual(reused.data, {
+        title: 'IdempotencyKeyReused',
+        status: 422,
+        detail: 'This key was used for a different request.',
+      });
+      assert.strictEqual(app.store.count(), 1);
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+    }
+  });
+
+  test('P11: two different keys make two bookings', async () => {
+    const app = setupApp();
+    const srv = app.server;
+    await new Promise(resolve => srv.listen(0, resolve));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const first = await client.post(
+        `${url}/reservations`,
+        {
+          guest: { name: 'Maya', email: 'maya@example.com' },
+          roomNumber: 'R7',
+          checkIn: '2026-11-12',
+          checkOut: '2026-11-14',
+        },
+        { headers: { 'Idempotency-Key': 'k-maya' } }
+      );
+      const second = await client.post(
+        `${url}/reservations`,
+        {
+          guest: { name: 'Omar', email: 'omar@example.com' },
+          roomNumber: 'R8',
+          checkIn: '2026-11-12',
+          checkOut: '2026-11-14',
+        },
+        { headers: { 'Idempotency-Key': 'k-omar' } }
+      );
+
+      assert.strictEqual(first.status, 201);
+      assert.strictEqual(second.status, 201);
+      assert.notStrictEqual(first.data.id, second.data.id);
+      assert.strictEqual(app.store.count(), 2);
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+    }
+  });
+
+  test('P11 Step 6: the retry helper stops at its deadline', async () => {
+    let attempts = 0;
+    let slept = 0;
+    let clock = 0;
+    const fakeTime = {
+      wait: ceiling => ceiling,
+      sleep: milliseconds => {
+        slept += milliseconds;
+        clock += milliseconds;
+      },
+      now: () => clock,
+    };
+
+    await assert.rejects(
+      withBackoff(() => {
+        attempts += 1;
+        throw new Error('the server never answered');
+      }, 1000, fakeTime),
+      { message: 'the server never answered' }
+    );
+    assert.strictEqual(attempts, 4, 'waits of 100, 200, 400 fit in 1000 ms; 800 does not');
+    assert.strictEqual(slept, 700, '100 + 200 + 400, and then it stopped');
+
+    // Each attempt takes 300 ms to fail -> clock advances during attempts too
+    attempts = 0;
+    slept = 0;
+    clock = 0;
+    await assert.rejects(
+      withBackoff(() => {
+        attempts += 1;
+        clock += 300;
+        throw new Error('the server never answered');
+      }, 1000, fakeTime),
+      { message: 'the server never answered' }
+    );
+    assert.strictEqual(attempts, 3, 'ends at 300, 700, 1200; at 1200 the 400 ms wait would pass 1000 ms');
+    assert.strictEqual(slept, 300, '100 + 200, and then it stopped');
   });
 });

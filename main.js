@@ -1,12 +1,15 @@
 // main.js — P07 Hotel booking web app & wiring
 // main.js is the only application file allowed to import from internal/
 
+import pg from 'pg';
 import { Room } from './src/rooms/index.js';
 import { InMemoryRoomCatalog } from './src/rooms/internal/catalog.js';
 import { PostgresRoomCatalog } from './src/rooms/internal/postgres_catalog.js';
 import { BookingService, Guest, DateRange } from './src/reservations/index.js';
 import { InMemoryReservationStore } from './src/reservations/internal/store.js';
 import { PostgresReservationStore } from './src/reservations/internal/postgres_store.js';
+import { InMemoryIdempotencyStore } from './src/reservations/internal/idempotency-store.js';
+import { PostgresIdempotencyStore } from './src/reservations/internal/postgres-idempotency-store.js';
 import { EmailNotificationSender } from './src/notifications/internal/email.js';
 import { ResilientNotificationSender } from './src/notifications/internal/resilient.js';
 import { createServer, Stats, CountingReservationStore } from './src/api.js';
@@ -73,33 +76,10 @@ async function runRace() {
 
 async function startServer() {
   const useInMemory = process.argv.includes('--in-memory');
-  let roomCatalog;
-  let reservationStore;
-
-  if (useInMemory) {
-    roomCatalog = new InMemoryRoomCatalog([
-      new Room('R7', 'Standard'),
-      new Room('R8', 'Deluxe'),
-    ]);
-    reservationStore = new InMemoryReservationStore();
-  } else {
-    roomCatalog = new PostgresRoomCatalog();
-    reservationStore = new PostgresReservationStore();
-  }
-
-  let cache = null;
-  if (!useInMemory) {
-    const redis = await createClient({ socket: { host: 'localhost', port: Number(process.env.HOTEL_REDIS_PORT ?? 6380) } })
-      .on('error', error => console.error('Redis error:', error))
-      .connect();
-    cache = new AvailabilityCache(new RedisKeyValueStore(redis));
-  }
-
   const slowStepSeconds = Number(process.env.HOTEL_SLOW_STEP || 0);
   const slowStepMs = slowStepSeconds * 1000;
 
   const stats = new Stats();
-  const countingStore = new CountingReservationStore(reservationStore, stats);
   const emailSender = new EmailNotificationSender({
     fail: process.env.HOTEL_EMAIL_FAIL === 'true',
     delayMs: Number(process.env.HOTEL_EMAIL_DELAY_MS || 0),
@@ -107,8 +87,68 @@ async function startServer() {
   const notifications = new ResilientNotificationSender(emailSender, {
     timeoutMs: Number(process.env.HOTEL_EMAIL_TIMEOUT_MS || 2000),
   });
-  const service = new BookingService(roomCatalog, countingStore, notifications, slowStepMs);
-  const server = createServer(service, roomCatalog, stats, cache);
+
+  let roomCatalog;
+  let cache = null;
+  let unitOfWork;
+
+  if (useInMemory) {
+    roomCatalog = new InMemoryRoomCatalog([
+      new Room('R7', 'Standard'),
+      new Room('R8', 'Deluxe'),
+    ]);
+    const reservationStore = new InMemoryReservationStore();
+    const keys = new InMemoryIdempotencyStore();
+    const service = new BookingService(
+      roomCatalog,
+      new CountingReservationStore(reservationStore, stats),
+      notifications,
+      slowStepMs
+    );
+    unitOfWork = work => work(service, keys);
+  } else {
+    const pool = new pg.Pool({
+      host: process.env.PGHOST || 'localhost',
+      port: Number(process.env.HOTEL_DB_PORT || process.env.PGPORT || 5435),
+      database: process.env.PGDATABASE || 'hotel',
+      user: process.env.PGUSER || 'hotel',
+      password: process.env.PGPASSWORD || 'hotel',
+    });
+    roomCatalog = new PostgresRoomCatalog(pool);
+
+    const redis = await createClient({ socket: { host: 'localhost', port: Number(process.env.HOTEL_REDIS_PORT ?? 6380) } })
+      .on('error', error => console.error('Redis error:', error))
+      .connect();
+    cache = new AvailabilityCache(new RedisKeyValueStore(redis));
+
+    // P11: one explicit transaction per request shared by reservations and idempotency keys.
+    // Commits only when the answer is 2xx; any non-2xx or thrown error rolls back both writes.
+    unitOfWork = async work => {
+      const client = await pool.connect();
+      let broken = false;
+      try {
+        await client.query('BEGIN');
+        const store = new PostgresReservationStore(client, { inTransaction: true });
+        const keys = new PostgresIdempotencyStore(client);
+        const service = new BookingService(
+          roomCatalog,
+          new CountingReservationStore(store, stats),
+          notifications,
+          slowStepMs
+        );
+        const answer = await work(service, keys);
+        await client.query(answer.status >= 200 && answer.status < 300 ? 'COMMIT' : 'ROLLBACK');
+        return answer;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => { broken = true; });
+        throw error;
+      } finally {
+        client.release(broken);
+      }
+    };
+  }
+
+  const server = createServer(unitOfWork, roomCatalog, stats, cache);
 
   const PORT = Number(process.env.HOTEL_PORT || process.env.PORT || 5080);
   server.listen(PORT, () => {

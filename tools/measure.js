@@ -27,16 +27,26 @@ const get = path => new Promise((resolve, reject) => {
   }).on('error', reject);
 });
 
-const before = JSON.parse(await get('/stats'));
+const before = JSON.parse(await get('/stats').catch(handleConnectionError));
 const times = [];
 const started = performance.now();
 for (let i = 0; i < searches; i++) {
   const start = performance.now();
-  await get(`/rooms/availability?checkIn=${checkIn}&checkOut=${checkOut}`);
+  await get(`/rooms/availability?checkIn=${checkIn}&checkOut=${checkOut}`).catch(handleConnectionError);
   times.push(performance.now() - start);
 }
 const total = (performance.now() - started) / 1000;
-const after = JSON.parse(await get('/stats'));
+const after = JSON.parse(await get('/stats').catch(handleConnectionError));
+
+function handleConnectionError(err) {
+  const isRefused = err?.code === 'ECONNREFUSED' || err?.errors?.some?.(e => e.code === 'ECONNREFUSED');
+  if (isRefused) {
+    console.error('Error: http://localhost:5080 ga ulanib bo‘lmadi (ECONNREFUSED).');
+    console.error('Avval 1-terminalda "npm start" ni ishga tushiring va uni yopmasdan (Ctrl+C bosmasdan), 2-terminalda "node tools/measure.js" ni bajaring.');
+    process.exit(1);
+  }
+  throw err;
+}
 
 times.sort((a, b) => a - b);
 const p95 = times[Math.ceil(0.95 * searches) - 1]; // 950 of the 1,000 searches were this fast or faster

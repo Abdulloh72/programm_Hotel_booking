@@ -10,6 +10,7 @@ import { BookingService, Guest, DateRange } from '../src/reservations/index.js';
 import { Room } from '../src/rooms/index.js';
 import { InMemoryReservationStore } from '../src/reservations/internal/store.js';
 import { PostgresReservationStore } from '../src/reservations/internal/postgres_store.js';
+import { PostgresIdempotencyStore } from '../src/reservations/internal/postgres-idempotency-store.js';
 
 class FakeNotificationSender {
   constructor() {
@@ -112,4 +113,62 @@ test('PostgresReservationStore rethrows non-conflict database errors', async () 
     () => service.reserve(new Guest('Maya', 'maya@example.com'), new Room('R7', 'Standard'), stay),
     { code: '57P01' }
   );
+});
+
+test('P11: PostgresIdempotencyStore catches 23505 after ROLLBACK TO SAVEPOINT and returns stored claim', async () => {
+  const queries = [];
+  const mockClient = {
+    async query(sql, params) {
+      queries.push(sql);
+      if (sql.startsWith('INSERT INTO idempotency_keys')) {
+        const err = new Error('duplicate key value violates unique constraint');
+        err.code = '23505';
+        throw err;
+      }
+      if (sql.startsWith('SELECT request_hash, reservation_id')) {
+        return { rows: [{ request_hash: 'abc123', reservation_id: 'R101' }] };
+      }
+      return { rows: [] };
+    },
+  };
+
+  const store = new PostgresIdempotencyStore(mockClient);
+  const claim = await store.claim('k-7f3a', 'abc123');
+
+  assert.strictEqual(claim.claimed, false);
+  assert.strictEqual(claim.storedHash, 'abc123');
+  assert.strictEqual(claim.storedReservationId, 'R101');
+  assert.ok(queries.includes('SAVEPOINT claim_key'));
+  assert.ok(queries.includes('ROLLBACK TO SAVEPOINT claim_key'));
+});
+
+test('P11: PostgresReservationStore retries deadlock (40P01) once inside transaction using SAVEPOINT', async () => {
+  let insertAttempts = 0;
+  const mockClient = {
+    async query(sql) {
+      if (sql === 'SAVEPOINT save_reservation;' || sql === 'ROLLBACK TO SAVEPOINT save_reservation;' || sql === 'RELEASE SAVEPOINT save_reservation;') {
+        return { rows: [] };
+      }
+      if (sql.includes('SELECT 1 FROM reservations')) return { rows: [] };
+      if (sql.includes("nextval('reservation_ids')")) return { rows: [{ id: 101 }] };
+      if (sql.includes('INSERT INTO reservations')) {
+        insertAttempts += 1;
+        if (insertAttempts === 1) {
+          const err = new Error('deadlock detected');
+          err.code = '40P01';
+          throw err;
+        }
+        return { rows: [] };
+      }
+      throw new Error(`Unexpected SQL: ${sql}`);
+    },
+  };
+
+  const store = new PostgresReservationStore(mockClient, { inTransaction: true });
+  const service = new BookingService([new Room('R7', 'Standard')], store, new FakeNotificationSender());
+  const stay = new DateRange(new Date(2026, 10, 12), new Date(2026, 10, 14));
+
+  const res = await service.reserve(new Guest('Maya', 'maya@example.com'), new Room('R7', 'Standard'), stay);
+  assert.strictEqual(String(res), 'Accepted R101');
+  assert.strictEqual(insertAttempts, 2);
 });

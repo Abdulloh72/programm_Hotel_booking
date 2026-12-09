@@ -164,3 +164,17 @@ The check "Reservations uses only the public contracts of other modules" failed 
 
 ## Proof
 - Tests: 25 green checks (8 domain behaviour + 3 architecture boundaries + 8 HTTP API tests + 3 P09 concurrency tests + 3 P10 S3 resilience tests).
+
+---
+
+# P11 design notes
+
+- Step 1 test: sends `POST /reservations` twice with `Idempotency-Key: k-7f3a` and asserts both return `201` with the same body and 1 reservation in the store; before the fix, the second request gets `409 Unavailable` for Maya's own room.
+- Step 2: added `idempotency_keys` table (`key PRIMARY KEY`, `request_hash`, `reservation_id`, `created_at`) to `db/init.sql`.
+- Step 3–4: `PostgresIdempotencyStore` and `PostgresReservationStore` share one transaction (`BEGIN`/`COMMIT`/`ROLLBACK`) via `unitOfWork` in `main.js`. On `claim()`, PostgreSQL's `23505` (unique violation) after `ROLLBACK TO SAVEPOINT claim_key` means "this key was already claimed" — the server skips booking and returns `201` with the stored `reservation_id`. `PostgresReservationStore.save()` wraps `INSERT` in `SAVEPOINT save_reservation` and retries deadlock `40P01` once.
+- Step 5: comparing `md5(guestName|guestEmail|roomNumber|checkIn|checkOut)` detects reused keys and answers `422` (`application/problem+json`, `IdempotencyKeyReused`); `docs/openapi.yaml` updated to `1.3.0`.
+- Step 6: added `withBackoff` (`100 ms` base, `3200 ms` cap, full jitter, monotonic clock deadline) in `src/api-retry.js`.
+- Step 7: documented architectural tradeoffs in `docs/adr-005-idempotent-booking.md`.
+
+## Proof
+- Tests: 31 green checks (8 domain behaviour + 3 architecture boundaries + 12 HTTP API/idempotency/retry tests + 5 P09/P11 concurrency & PostgreSQL savepoint tests + 3 P10 S3 resilience tests).

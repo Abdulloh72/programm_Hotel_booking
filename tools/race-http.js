@@ -5,6 +5,13 @@
 // node tools/race-http.js                         -> both requests to http://localhost:5080
 // node tools/race-http.js http://localhost:5081   -> Omar's request to the second instance
 
+import axios from 'axios';
+
+const client = axios.create({
+  validateStatus: () => true,
+  transformResponse: [data => data],
+});
+
 const MAYA = {
   guest: { name: 'Maya', email: 'maya@example.com' },
   roomNumber: 'R7',
@@ -26,15 +33,10 @@ const REASONS = {
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function book(baseUrl, body) {
-  const res = await fetch(`${baseUrl}/reservations`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  const text = await res.text();
+  const res = await client.post(`${baseUrl}/reservations`, body);
   return {
     status: res.status,
-    line: `${REASONS[res.status] ?? res.status} ${text}`,
+    line: `${REASONS[res.status] ?? res.status} ${res.data}`,
   };
 }
 
@@ -43,9 +45,9 @@ async function main() {
   const omarBase = process.argv[2] || mayaBase;
 
   // Warm-up GET /stats so connection pool / JIT overhead doesn't flip the order.
-  await fetch(`${mayaBase}/stats`);
+  await client.get(`${mayaBase}/stats`);
   if (omarBase !== mayaBase) {
-    await fetch(`${omarBase}/stats`);
+    await client.get(`${omarBase}/stats`);
   }
 
   console.log('Two bookings for R7, 2026-11-12 to 2026-11-14, sent at the same moment.');
@@ -66,14 +68,23 @@ async function main() {
 
   const accepted = [maya, omar].filter(r => r.status === 201).length;
   console.log(`Confirmed reservations for R7 on 12-14 Nov: ${accepted}`);
-  console.log(
-    accepted > 1
-      ? 'DOUBLE BOOKED: the room has two confirmed reservations for the same nights.'
-      : 'CORRECT: one booking was accepted and one was refused.'
-  );
+  if (accepted > 1) {
+    console.log('DOUBLE BOOKED: the room has two confirmed reservations for the same nights.');
+  } else if (accepted === 1) {
+    console.log('CORRECT: one booking was accepted and one was refused.');
+  } else {
+    console.log('NO NEW BOOKING ACCEPTED: R7 is already booked for 12-14 Nov (cancel the previous reservation first to re-test the race).');
+  }
 }
 
 main().catch(err => {
+  const isRefused = err?.code === 'ECONNREFUSED' || err?.cause?.code === 'ECONNREFUSED';
+  if (isRefused) {
+    const target = err?.config?.url || 'http://localhost:5080';
+    console.error(`Error: ${target} ga ulanib bo‘lmadi (ECONNREFUSED).`);
+    console.error('Avval 1-terminalda "npm start" ni ishga tushiring va uni yopmasdan (Ctrl+C bosmasdan), 2-terminalda "node tools/race-http.js" ni bajaring.');
+    process.exit(1);
+  }
   console.error(err);
   process.exit(1);
 });

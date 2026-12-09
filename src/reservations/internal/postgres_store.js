@@ -3,7 +3,10 @@ import pg from 'pg';
 import { DateRange, Guest, Reservation } from '../domain.js';
 
 export class PostgresReservationStore {
-  constructor(poolOrConfig) {
+  #inTransaction;
+
+  constructor(poolOrConfig, { inTransaction = false } = {}) {
+    this.#inTransaction = inTransaction;
     if (poolOrConfig && typeof poolOrConfig.query === 'function') {
       this.pool = poolOrConfig;
     } else {
@@ -51,24 +54,42 @@ export class PostgresReservationStore {
         status = EXCLUDED.status;
     `;
     const roomNumber = reservation.room?.number ?? reservation.room?.id ?? reservation.room;
-    try {
-      await this.pool.query(query, [
-        reservation.id,
-        reservation.guest.name,
-        reservation.guest.email,
-        roomNumber,
-        reservation.stay.checkIn,
-        reservation.stay.checkOut,
-        reservation.status ?? 'Confirmed',
-      ]);
-      return true;
-    } catch (err) {
-      // 23P01 = exclusion_violation (no_overlapping_confirmed_bookings)
-      if (err.code === '23P01') {
-        return false;
+    const params = [
+      reservation.id,
+      reservation.guest.name,
+      reservation.guest.email,
+      roomNumber,
+      reservation.stay.checkIn,
+      reservation.stay.checkOut,
+      reservation.status ?? 'Confirmed',
+    ];
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (this.#inTransaction) {
+        await this.pool.query('SAVEPOINT save_reservation;');
       }
-      throw err;
+      try {
+        await this.pool.query(query, params);
+        if (this.#inTransaction) {
+          await this.pool.query('RELEASE SAVEPOINT save_reservation;');
+        }
+        return true;
+      } catch (err) {
+        if (this.#inTransaction) {
+          await this.pool.query('ROLLBACK TO SAVEPOINT save_reservation;');
+        }
+        // 23P01 = exclusion_violation (no_overlapping_confirmed_bookings)
+        if (err.code === '23P01') {
+          return false;
+        }
+        // 40P01 = deadlock_detected; retry once inside the transaction
+        if (err.code === '40P01' && attempt === 0) {
+          continue;
+        }
+        throw err;
+      }
     }
+    return false;
   }
 
   async find(id) {

@@ -1,8 +1,11 @@
 // src/api.js
+import crypto from 'node:crypto';
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import express from 'express';
 import { DateRange, Guest } from './reservations/index.js';
+import { InMemoryIdempotencyStore } from './reservations/internal/idempotency-store.js';
 import { Room } from './rooms/index.js';
 
 // The four counters of GET /stats. Node.js runs one request's code at a time, so ++ is exact.
@@ -66,161 +69,161 @@ export class CountingReservationStore {
   }
 }
 
-function parseBody(req) {
-  return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', chunk => { body += chunk; });
-    req.on('end', () => {
-      if (!body.trim()) return resolve({});
-      try {
-        resolve(JSON.parse(body));
-      } catch (err) {
-        reject(err);
-      }
-    });
-    req.on('error', reject);
-  });
+async function resolveAllRooms(roomCatalog, bookingService) {
+  if (roomCatalog && typeof roomCatalog.all === 'function') {
+    return roomCatalog.all();
+  }
+  if (Array.isArray(bookingService.rooms)) {
+    return bookingService.rooms;
+  }
+  if (typeof bookingService.rooms?.all === 'function') {
+    return bookingService.rooms.all();
+  }
+  return [];
 }
 
-function sendJson(res, statusCode, data) {
-  const json = JSON.stringify(data);
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(json),
-  });
-  res.end(json);
+function parseDateRange(checkInStr, checkOutStr) {
+  if (!checkInStr || !checkOutStr) return null;
+  const stay = new DateRange(new Date(checkInStr), new Date(checkOutStr));
+  return stay.isValid() ? stay : null;
 }
 
-export function createServer(bookingService, roomCatalog, stats = new Stats(), cache = null) {
-  const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-    const pathname = url.pathname;
-    const method = req.method;
+function requestHash(guestName, guestEmail, roomNumber, checkIn, checkOut) {
+  return crypto
+    .createHash('md5')
+    .update(`${guestName}|${guestEmail}|${roomNumber}|${checkIn}|${checkOut}`)
+    .digest('hex');
+}
 
-    try {
-      // 0. GET /stats
-      if (method === 'GET' && pathname === '/stats') {
-        const { searches, databaseQueries, cacheHits, cacheMisses } = stats;
-        return sendJson(res, 200, { searches, databaseQueries, cacheHits, cacheMisses });
-      }
+function jsonAnswer(status, body) {
+  return { status, body, headers: {} };
+}
 
-      // 1. GET /openapi.yaml
-      if (method === 'GET' && (pathname === '/openapi.yaml' || pathname === '/openapi.yml')) {
-        const specPath = path.resolve('docs/openapi.yaml');
-        const content = await fs.readFile(specPath, 'utf8');
-        res.writeHead(200, {
-          'Content-Type': 'application/yaml; charset=utf-8',
-          'Content-Length': Buffer.byteLength(content),
-        });
-        return res.end(content);
-      }
+function problemAnswer(status, title, detail) {
+  return {
+    status,
+    body: { title, status, detail },
+    headers: { 'Content-Type': 'application/problem+json' },
+  };
+}
 
-      // 2. GET /rooms/availability
-      if (method === 'GET' && pathname === '/rooms/availability') {
-        const checkInStr = url.searchParams.get('checkIn');
-        const checkOutStr = url.searchParams.get('checkOut');
-        const limitStr = url.searchParams.get('limit');
-        const after = url.searchParams.get('after');
+function emptyAnswer(status) {
+  return { status, body: undefined, headers: {} };
+}
 
-        if (!checkInStr || !checkOutStr) {
-          return sendJson(res, 400, { error: 'InvalidDates' });
-        }
+function sendAnswer(res, answer) {
+  for (const [header, value] of Object.entries(answer.headers || {})) {
+    res.setHeader(header, value);
+  }
+  if (answer.body === undefined) {
+    return res.status(answer.status).end();
+  }
+  return res.status(answer.status).json(answer.body);
+}
 
-        const checkIn = new Date(checkInStr);
-        const checkOut = new Date(checkOutStr);
-        const stay = new DateRange(checkIn, checkOut);
+export function createServer(
+  bookingServiceOrUnitOfWork,
+  roomCatalog,
+  stats = new Stats(),
+  cache = null,
+  idempotencyStore = new InMemoryIdempotencyStore()
+) {
+  const runInUnitOfWork = typeof bookingServiceOrUnitOfWork === 'function'
+    ? bookingServiceOrUnitOfWork
+    : (work => work(bookingServiceOrUnitOfWork, idempotencyStore));
 
-        if (!stay.isValid()) {
-          return sendJson(res, 400, { error: 'InvalidDates' });
-        }
+  const app = express();
+  app.use(express.json());
 
-        if (stats) stats.searches++;
+  // 0. GET /stats
+  app.get('/stats', (req, res) => {
+    const { searches, databaseQueries, cacheHits, cacheMisses } = stats;
+    res.status(200).json({ searches, databaseQueries, cacheHits, cacheMisses });
+  });
 
-        let allRooms = [];
-        if (roomCatalog && typeof roomCatalog.all === 'function') {
-          allRooms = await roomCatalog.all();
-        } else if (Array.isArray(bookingService.rooms)) {
-          allRooms = bookingService.rooms;
-        } else if (typeof bookingService.rooms?.all === 'function') {
-          allRooms = await bookingService.rooms.all();
-        }
+  // 1. GET /openapi.yaml
+  app.get(['/openapi.yaml', '/openapi.yml'], async (req, res) => {
+    const specPath = path.resolve('docs/openapi.yaml');
+    const content = await fs.readFile(specPath, 'utf8');
+    res.status(200).type('application/yaml; charset=utf-8').send(content);
+  });
 
-        let freeRooms;
-        if (cache) {
-          const key = await cache.key(checkInStr, checkOutStr);
-          const cached = await cache.get(key);
-          if (cached !== null && cached !== undefined) {
-            if (stats) stats.cacheHits++;
-            const numbers = cached.length ? cached.split(',') : [];
-            freeRooms = allRooms.filter(r => numbers.includes(r.number ?? r.id));
-          } else {
-            if (stats) stats.cacheMisses++;
-            freeRooms = await bookingService.findFreeRooms(stay);
-            const numbers = freeRooms.map(r => r.number ?? r.id).sort().join(',');
-            await cache.set(key, numbers);
-          }
+  // 2. GET /rooms/availability
+  app.get('/rooms/availability', async (req, res) => {
+    const { checkIn: checkInStr, checkOut: checkOutStr, limit: limitStr, after } = req.query;
+    const stay = parseDateRange(checkInStr, checkOutStr);
+    if (!stay) {
+      return res.status(400).json({ error: 'InvalidDates' });
+    }
+
+    if (stats) stats.searches++;
+
+    const answer = await runInUnitOfWork(async bookingService => {
+      const allRooms = await resolveAllRooms(roomCatalog, bookingService);
+
+      let freeRooms;
+      if (cache) {
+        const key = await cache.key(checkInStr, checkOutStr);
+        const cached = await cache.get(key);
+        if (cached !== null && cached !== undefined) {
+          if (stats) stats.cacheHits++;
+          const numbers = cached.length ? cached.split(',') : [];
+          freeRooms = allRooms.filter(r => numbers.includes(r.number ?? r.id));
         } else {
+          if (stats) stats.cacheMisses++;
           freeRooms = await bookingService.findFreeRooms(stay);
+          const numbers = freeRooms.map(r => r.number ?? r.id).sort().join(',');
+          await cache.set(key, numbers);
         }
-
-        if (after) {
-          freeRooms = freeRooms.filter(r => (r.number ?? r.id) > after);
-        }
-
-        freeRooms.sort((a, b) => ((a.number ?? a.id) < (b.number ?? b.id) ? -1 : 1));
-
-        if (limitStr) {
-          const limit = parseInt(limitStr, 10);
-          if (!isNaN(limit) && limit >= 0) {
-            freeRooms = freeRooms.slice(0, limit);
-          }
-        }
-
-        const payload = freeRooms.map(r => ({
-          number: r.number ?? r.id,
-          type: r.type,
-        }));
-        return sendJson(res, 200, payload);
+      } else {
+        freeRooms = await bookingService.findFreeRooms(stay);
       }
 
-      // 3. POST /reservations
-      if (method === 'POST' && pathname === '/reservations') {
-        let body;
-        try {
-          body = await parseBody(req);
-        } catch {
-          return sendJson(res, 400, { error: 'InvalidDates' });
+      if (after) {
+        freeRooms = freeRooms.filter(r => (r.number ?? r.id) > after);
+      }
+
+      freeRooms.sort((a, b) => ((a.number ?? a.id) < (b.number ?? b.id) ? -1 : 1));
+
+      if (limitStr) {
+        const limit = parseInt(limitStr, 10);
+        if (!isNaN(limit) && limit >= 0) {
+          freeRooms = freeRooms.slice(0, limit);
         }
+      }
 
-        const { guest: guestData, roomNumber, checkIn: inStr, checkOut: outStr } = body || {};
-        if (!guestData || !roomNumber || !inStr || !outStr) {
-          return sendJson(res, 400, { error: 'InvalidDates' });
-        }
+      const payload = freeRooms.map(r => ({
+        number: r.number ?? r.id,
+        type: r.type,
+      }));
+      return jsonAnswer(200, payload);
+    });
 
-        const checkIn = new Date(inStr);
-        const checkOut = new Date(outStr);
-        const stay = new DateRange(checkIn, checkOut);
+    return sendAnswer(res, answer);
+  });
 
-        if (!stay.isValid()) {
-          return sendJson(res, 400, { error: 'InvalidDates' });
-        }
+  // 3. POST /reservations
+  app.post('/reservations', async (req, res) => {
+    const { guest: guestData, roomNumber, checkIn: inStr, checkOut: outStr } = req.body || {};
+    if (!guestData || !guestData.name || !guestData.email || !roomNumber || !inStr || !outStr) {
+      return res.status(400).json({ error: 'InvalidDates' });
+    }
 
-        let allRooms = [];
-        if (roomCatalog && typeof roomCatalog.all === 'function') {
-          allRooms = await roomCatalog.all();
-        } else if (Array.isArray(bookingService.rooms)) {
-          allRooms = bookingService.rooms;
-        } else if (typeof bookingService.rooms?.all === 'function') {
-          allRooms = await bookingService.rooms.all();
-        }
+    const stay = parseDateRange(inStr, outStr);
+    if (!stay) {
+      return res.status(400).json({ error: 'InvalidDates' });
+    }
 
-        const room = allRooms.find(r => (r.number ?? r.id) === roomNumber) || new Room(roomNumber, 'Standard');
-        const guest = new Guest(guestData.name, guestData.email);
+    const key = req.get('Idempotency-Key');
+    const hash = requestHash(guestData.name, guestData.email, roomNumber, inStr, outStr);
 
-        const result = await bookingService.reserve(guest, room, stay);
+    const answer = await runInUnitOfWork(async (bookingService, keys) => {
+      const allRooms = await resolveAllRooms(roomCatalog, bookingService);
+      const room = allRooms.find(r => (r.number ?? r.id) === roomNumber) || new Room(roomNumber, 'Standard');
+      const guest = new Guest(guestData.name, guestData.email);
 
+      const toAnswer = result => {
         if (result.outcome === 'Accepted') {
-          if (cache) await cache.invalidate();
           const responseBody = {
             id: result.reservationId,
             status: 'Confirmed',
@@ -228,34 +231,76 @@ export function createServer(bookingService, roomCatalog, stats = new Stats(), c
           if (result.notificationFailed) {
             responseBody.notificationFailed = true;
           }
-          return sendJson(res, 201, responseBody);
+          return jsonAnswer(201, responseBody);
         }
         if (result.outcome === 'Unavailable') {
-          return sendJson(res, 409, { error: 'Unavailable' });
+          return jsonAnswer(409, { error: 'Unavailable' });
         }
-        return sendJson(res, 400, { error: 'InvalidDates' });
+        return jsonAnswer(400, { error: 'InvalidDates' });
+      };
+
+      // P11: no Idempotency-Key header keeps exact P10 behaviour.
+      if (key === undefined) {
+        return toAnswer(await bookingService.reserve(guest, room, stay));
       }
 
-      // 4. DELETE /reservations/:id
-      const deleteMatch = pathname.match(/^\/reservations\/([^/]+)$/);
-      if (method === 'DELETE' && deleteMatch) {
-        const id = decodeURIComponent(deleteMatch[1]);
-        const cancelled = await bookingService.cancel(id);
-        if (cancelled) {
-          if (cache) await cache.invalidate();
-          res.writeHead(204);
-          return res.end();
+      // 1. Claim the key. Database primary key (or in-memory Map) decides who was first.
+      const claim = await keys.claim(key, hash);
+      if (!claim.claimed) {
+        if (claim.storedHash !== hash) {
+          return problemAnswer(422, 'IdempotencyKeyReused', 'This key was used for a different request.');
         }
-        return sendJson(res, 404, { error: 'NotFound' });
+        return jsonAnswer(201, {
+          id: claim.storedReservationId,
+          status: 'Confirmed',
+        });
       }
 
-      // Unknown route
-      return sendJson(res, 404, { error: 'NotFound' });
-    } catch (err) {
-      console.error('API Error:', err);
-      return sendJson(res, 500, { error: 'InternalServerError' });
+      // 2. New key: make the booking, then remember the reservation id or release the key.
+      const booking = await bookingService.reserve(guest, room, stay);
+      if (booking.outcome === 'Accepted') {
+        await keys.complete(key, booking.reservationId);
+      } else {
+        await keys.release(key);
+      }
+      return toAnswer(booking);
+    });
+
+    if (answer.status === 201 && cache) {
+      await cache.invalidate();
     }
+    return sendAnswer(res, answer);
   });
 
-  return server;
+  // 4. DELETE /reservations/:id
+  app.delete('/reservations/:id', async (req, res) => {
+    const answer = await runInUnitOfWork(async bookingService => {
+      const cancelled = await bookingService.cancel(req.params.id);
+      if (cancelled) {
+        return emptyAnswer(204);
+      }
+      return jsonAnswer(404, { error: 'NotFound' });
+    });
+
+    if (answer.status === 204 && cache) {
+      await cache.invalidate();
+    }
+    return sendAnswer(res, answer);
+  });
+
+  // Unknown route
+  app.use((req, res) => {
+    res.status(404).json({ error: 'NotFound' });
+  });
+
+  // Error handler
+  app.use((err, req, res, _next) => {
+    if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+      return res.status(400).json({ error: 'InvalidDates' });
+    }
+    console.error('API Error:', err);
+    return res.status(500).json({ error: 'InternalServerError' });
+  });
+
+  return http.createServer(app);
 }
