@@ -17,6 +17,8 @@ import { BookingService } from '../src/reservations/index.js';
 import { InMemoryReservationStore } from '../src/reservations/internal/store.js';
 import { EmailNotificationSender } from '../src/notifications/internal/email.js';
 import { ResilientNotificationSender } from '../src/notifications/internal/resilient.js';
+import { ReadFrom, ReadYourWrites, READ_FROM_HEADER } from '../src/api-reads.js';
+import { InMemoryIdempotencyStore } from '../src/reservations/internal/idempotency-store.js';
 
 class InMemoryKeyValueStore {
   #values = new Map();
@@ -34,7 +36,10 @@ class InMemoryKeyValueStore {
   }
 }
 
-function setupApp(slowStepMs = 0, notifications = new EmailNotificationSender()) {
+function setupApp(slowStepMs = 0, notifications = new EmailNotificationSender(), {
+  replicaIsBehind = false,
+  now = Date.now,
+} = {}) {
   const catalog = new InMemoryRoomCatalog([
     new Room('R7', 'Standard'),
     new Room('R8', 'Deluxe'),
@@ -43,8 +48,16 @@ function setupApp(slowStepMs = 0, notifications = new EmailNotificationSender())
   const stats = new Stats();
   const countingStore = new CountingReservationStore(store, stats);
   const service = new BookingService(catalog.all(), countingStore, notifications, slowStepMs);
+  const replica = replicaIsBehind
+    ? new BookingService(catalog.all(), new CountingReservationStore(
+      new InMemoryReservationStore(), stats), notifications)
+    : service;
   const cache = new AvailabilityCache(new InMemoryKeyValueStore());
-  const server = createServer(service, catalog, stats, cache);
+  const reads = async (wanted, work) =>
+    ({ answer: await work(wanted === ReadFrom.Primary ? service : replica), from: wanted });
+  const ownWrites = new ReadYourWrites(now, 5);
+  const server = createServer(service, catalog, stats, cache,
+    new InMemoryIdempotencyStore(), reads, ownWrites);
   return { server, service, store, stats, cache };
 }
 
@@ -67,6 +80,7 @@ describe('Hotel Booking API', () => {
   test('search 200: finds available rooms', async () => {
     const res = await client.get(`${baseUrl}/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`);
     assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.headers[READ_FROM_HEADER.toLowerCase()], 'replica');
     const rooms = res.data;
     assert.strictEqual(rooms.length, 2);
     assert.deepStrictEqual(rooms.map(r => r.number), ['R7', 'R8']);
@@ -122,6 +136,7 @@ describe('Hotel Booking API', () => {
     // First cancel existing R101 from previous test
     const res1 = await client.delete(`${baseUrl}/reservations/R101`);
     assert.strictEqual(res1.status, 204);
+    assert.ok(res1.headers['set-cookie'][0].startsWith('hotel-wrote-at='));
 
     // Cancel again -> 404
     const res2 = await client.delete(`${baseUrl}/reservations/R101`);
@@ -144,6 +159,7 @@ describe('Hotel Booking API', () => {
       const res2 = await client.get(searchUrl);
       const second = res2.data;
       assert.deepStrictEqual(second, first);
+      assert.strictEqual(res2.headers[READ_FROM_HEADER.toLowerCase()], undefined);
 
       const statsRes = await client.get(`${url}/stats`);
       const statsJson = statsRes.data;
@@ -247,6 +263,124 @@ describe('Hotel Booking API', () => {
       const searchRes = await client.get(`${url}/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14`);
       const freeRooms = searchRes.data;
       assert.deepStrictEqual(freeRooms.map(r => r.number), ['R8']);
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+    }
+  });
+
+  test('P12: a booking can be read back and R999 returns 404', async () => {
+    const app = setupApp();
+    const srv = app.server;
+    await new Promise(resolve => srv.listen(0, resolve));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const booked = await client.post(`${url}/reservations`, {
+        guest: { name: 'Maya', email: 'maya@example.com' },
+        roomNumber: 'R7',
+        checkIn: '2026-11-12',
+        checkOut: '2026-11-14',
+      });
+      assert.strictEqual(booked.status, 201);
+
+      const page = await client.get(`${url}/reservations/R101`);
+      assert.strictEqual(page.status, 200);
+      assert.strictEqual(page.headers[READ_FROM_HEADER.toLowerCase()], 'replica');
+      assert.deepStrictEqual(page.data, {
+        id: 'R101',
+        room: 'R7',
+        checkIn: '2026-11-12',
+        checkOut: '2026-11-14',
+        status: 'Confirmed',
+      });
+
+      const missing = await client.get(`${url}/reservations/R999`);
+      assert.strictEqual(missing.status, 404);
+      assert.strictEqual(missing.data.error, undefined);
+      assert.strictEqual(missing.data.title, 'NotFound');
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+    }
+  });
+
+  test('P12: a guest sees her own booking while the replica is behind', async () => {
+    const app = setupApp(0, new EmailNotificationSender(), { replicaIsBehind: true });
+    const srv = app.server;
+    await new Promise(resolve => srv.listen(0, resolve));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const booked = await client.post(`${url}/reservations`, {
+        guest: { name: 'Maya', email: 'maya@example.com' },
+        roomNumber: 'R7',
+        checkIn: '2026-11-12',
+        checkOut: '2026-11-14',
+      });
+      const cookie = booked.headers['set-cookie'][0].split(';')[0];
+      const page = await client.get(`${url}/reservations/R101`, {
+        headers: { Cookie: cookie },
+      });
+
+      assert.strictEqual(page.status, 200);
+      assert.strictEqual(page.headers[READ_FROM_HEADER.toLowerCase()], 'primary');
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+    }
+  });
+
+  test('P12: someone who has not written reads the replica', async () => {
+    const app = setupApp(0, new EmailNotificationSender(), { replicaIsBehind: true });
+    const srv = app.server;
+    await new Promise(resolve => srv.listen(0, resolve));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      await client.post(`${url}/reservations`, {
+        guest: { name: 'Maya', email: 'maya@example.com' },
+        roomNumber: 'R7',
+        checkIn: '2026-11-12',
+        checkOut: '2026-11-14',
+      });
+      const page = await client.get(`${url}/reservations/R101`);
+
+      assert.strictEqual(page.status, 404);
+      assert.strictEqual(page.headers[READ_FROM_HEADER.toLowerCase()], 'replica');
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+    }
+  });
+
+  test('P12: reads return to the replica when the window ends', async () => {
+    let ms = Date.UTC(2026, 10, 12, 9, 0, 0);
+    const app = setupApp(0, new EmailNotificationSender(), {
+      replicaIsBehind: true,
+      now: () => ms,
+    });
+    const srv = app.server;
+    await new Promise(resolve => srv.listen(0, resolve));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const booked = await client.post(`${url}/reservations`, {
+        guest: { name: 'Maya', email: 'maya@example.com' },
+        roomNumber: 'R7',
+        checkIn: '2026-11-12',
+        checkOut: '2026-11-14',
+      });
+      const cookie = booked.headers['set-cookie'][0].split(';')[0];
+
+      ms += 4900;
+      const within = await client.get(`${url}/reservations/R101`, {
+        headers: { Cookie: cookie },
+      });
+      assert.strictEqual(within.headers[READ_FROM_HEADER.toLowerCase()], 'primary');
+
+      ms += 200;
+      const expired = await client.get(`${url}/reservations/R101`, {
+        headers: { Cookie: cookie },
+      });
+      assert.strictEqual(expired.status, 404);
+      assert.strictEqual(expired.headers[READ_FROM_HEADER.toLowerCase()], 'replica');
     } finally {
       await new Promise(resolve => srv.close(resolve));
     }

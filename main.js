@@ -15,6 +15,7 @@ import { ResilientNotificationSender } from './src/notifications/internal/resili
 import { createServer, Stats, CountingReservationStore } from './src/api.js';
 import { createClient } from 'redis';
 import { AvailabilityCache, RedisKeyValueStore } from './src/api-cache.js';
+import { ReadFrom, ReadYourWrites } from './src/api-reads.js';
 
 const ROOMS = new InMemoryRoomCatalog([
   new Room('R7', 'Standard'),
@@ -91,6 +92,11 @@ async function startServer() {
   let roomCatalog;
   let cache = null;
   let unitOfWork;
+  let reads;
+  const ownWrites = new ReadYourWrites(
+    Date.now,
+    Number(process.env.HOTEL_READ_YOUR_WRITES_SECONDS ?? 5)
+  );
 
   if (useInMemory) {
     roomCatalog = new InMemoryRoomCatalog([
@@ -106,6 +112,10 @@ async function startServer() {
       slowStepMs
     );
     unitOfWork = work => work(service, keys);
+    reads = async (wanted, work) => ({
+      answer: await work(service),
+      from: wanted,
+    });
   } else {
     const pool = new pg.Pool({
       host: process.env.PGHOST || 'localhost',
@@ -115,6 +125,15 @@ async function startServer() {
       password: process.env.PGPASSWORD || 'hotel',
     });
     roomCatalog = new PostgresRoomCatalog(pool);
+    const replica = new pg.Pool({
+      host: 'localhost',
+      port: Number(process.env.HOTEL_REPLICA_PORT || 5436),
+      database: process.env.PGDATABASE || 'hotel',
+      user: process.env.PGUSER || 'hotel',
+      password: process.env.PGPASSWORD || 'hotel',
+      connectionTimeoutMillis: 1000,
+    });
+    replica.on('error', () => {});
 
     const redis = await createClient({ socket: { host: 'localhost', port: Number(process.env.HOTEL_REDIS_PORT ?? 6380) } })
       .on('error', error => console.error('Redis error:', error))
@@ -146,9 +165,42 @@ async function startServer() {
         client.release(broken);
       }
     };
+
+    const readOn = (database, work) => {
+      const store = new PostgresReservationStore(database);
+      const catalog = database === replica
+        ? new PostgresRoomCatalog(database)
+        : roomCatalog;
+      const service = new BookingService(
+        catalog,
+        new CountingReservationStore(store, stats),
+        notifications
+      );
+      return work(service);
+    };
+
+    reads = async (wanted, work) => {
+      if (wanted === ReadFrom.Replica) {
+        try {
+          return { answer: await readOn(replica, work), from: ReadFrom.Replica };
+        } catch (error) {
+          const code = error?.code;
+          const connectionError = code === 'ECONNREFUSED' ||
+            code === 'ETIMEDOUT' ||
+            code === '57P01' ||
+            (typeof code === 'string' && code.startsWith('08'));
+          if (!connectionError) throw error;
+          console.log(
+            `The replica did not answer (${error.message || error.code}); reading from the primary.`
+          );
+        }
+      }
+      return { answer: await readOn(pool, work), from: ReadFrom.Primary };
+    };
   }
 
-  const server = createServer(unitOfWork, roomCatalog, stats, cache);
+  const server = createServer(unitOfWork, roomCatalog, stats, cache,
+    new InMemoryIdempotencyStore(), reads, ownWrites);
 
   const PORT = Number(process.env.HOTEL_PORT || process.env.PORT || 5080);
   server.listen(PORT, () => {

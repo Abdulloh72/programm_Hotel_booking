@@ -71,6 +71,10 @@ export class BookingService {
     return [];
   }
 
+  findReservation(reservationId) {
+    return this.store.find(reservationId);
+  }
+
   reserve(guest, room, stay) {
     if (!stay.isValid()) return new BookingResult('InvalidDates');
 

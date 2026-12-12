@@ -7,6 +7,7 @@ import express from 'express';
 import { DateRange, Guest } from './reservations/index.js';
 import { InMemoryIdempotencyStore } from './reservations/internal/idempotency-store.js';
 import { Room } from './rooms/index.js';
+import { ReadFrom, ReadYourWrites, READ_FROM_HEADER } from './api-reads.js';
 
 // The four counters of GET /stats. Node.js runs one request's code at a time, so ++ is exact.
 export class Stats {
@@ -126,11 +127,22 @@ export function createServer(
   roomCatalog,
   stats = new Stats(),
   cache = null,
-  idempotencyStore = new InMemoryIdempotencyStore()
+  idempotencyStore = new InMemoryIdempotencyStore(),
+  reads = null,
+  ownWrites = new ReadYourWrites(Date.now, 5)
 ) {
   const runInUnitOfWork = typeof bookingServiceOrUnitOfWork === 'function'
     ? bookingServiceOrUnitOfWork
     : (work => work(bookingServiceOrUnitOfWork, idempotencyStore));
+  const readRouter = reads ?? (async (wanted, work) => {
+    if (typeof bookingServiceOrUnitOfWork === 'function') {
+      return {
+        answer: await runInUnitOfWork(async service => work(service)),
+        from: ReadFrom.Primary,
+      };
+    }
+    return { answer: await work(bookingServiceOrUnitOfWork), from: ReadFrom.Primary };
+  });
 
   const app = express();
   app.use(express.json());
@@ -158,47 +170,56 @@ export function createServer(
 
     if (stats) stats.searches++;
 
-    const answer = await runInUnitOfWork(async bookingService => {
-      const allRooms = await resolveAllRooms(roomCatalog, bookingService);
-
-      let freeRooms;
-      if (cache) {
-        const key = await cache.key(checkInStr, checkOutStr);
-        const cached = await cache.get(key);
-        if (cached !== null && cached !== undefined) {
-          if (stats) stats.cacheHits++;
-          const numbers = cached.length ? cached.split(',') : [];
-          freeRooms = allRooms.filter(r => numbers.includes(r.number ?? r.id));
-        } else {
-          if (stats) stats.cacheMisses++;
-          freeRooms = await bookingService.findFreeRooms(stay);
-          const numbers = freeRooms.map(r => r.number ?? r.id).sort().join(',');
-          await cache.set(key, numbers);
-        }
+    let freeRooms;
+    let readFrom;
+    if (cache) {
+      const key = await cache.key(checkInStr, checkOutStr);
+      const cached = await cache.get(key);
+      if (cached !== null && cached !== undefined) {
+        if (stats) stats.cacheHits++;
+        const allRooms = await resolveAllRooms(
+          roomCatalog,
+          typeof bookingServiceOrUnitOfWork === 'function' ? null : bookingServiceOrUnitOfWork
+        );
+        const numbers = cached.length ? cached.split(',') : [];
+        freeRooms = allRooms.filter(r => numbers.includes(r.number ?? r.id));
       } else {
-        freeRooms = await bookingService.findFreeRooms(stay);
+        if (stats) stats.cacheMisses++;
+        const result = await readRouter(ownWrites.choose(req), service =>
+          service.findFreeRooms(stay)
+        );
+        freeRooms = await result.answer;
+        readFrom = result.from;
+        const numbers = freeRooms.map(r => r.number ?? r.id).sort().join(',');
+        await cache.set(key, numbers);
       }
+    } else {
+      const result = await readRouter(ownWrites.choose(req), service =>
+        service.findFreeRooms(stay)
+      );
+      freeRooms = await result.answer;
+      readFrom = result.from;
+    }
 
-      if (after) {
-        freeRooms = freeRooms.filter(r => (r.number ?? r.id) > after);
+    if (after) {
+      freeRooms = freeRooms.filter(r => (r.number ?? r.id) > after);
+    }
+
+    freeRooms.sort((a, b) => ((a.number ?? a.id) < (b.number ?? b.id) ? -1 : 1));
+
+    if (limitStr) {
+      const limit = parseInt(limitStr, 10);
+      if (!isNaN(limit) && limit >= 0) {
+        freeRooms = freeRooms.slice(0, limit);
       }
+    }
 
-      freeRooms.sort((a, b) => ((a.number ?? a.id) < (b.number ?? b.id) ? -1 : 1));
-
-      if (limitStr) {
-        const limit = parseInt(limitStr, 10);
-        if (!isNaN(limit) && limit >= 0) {
-          freeRooms = freeRooms.slice(0, limit);
-        }
-      }
-
-      const payload = freeRooms.map(r => ({
-        number: r.number ?? r.id,
-        type: r.type,
-      }));
-      return jsonAnswer(200, payload);
-    });
-
+    const payload = freeRooms.map(r => ({
+      number: r.number ?? r.id,
+      type: r.type,
+    }));
+    const answer = jsonAnswer(200, payload);
+    if (readFrom) answer.headers[READ_FROM_HEADER] = readFrom;
     return sendAnswer(res, answer);
   });
 
@@ -269,7 +290,30 @@ export function createServer(
     if (answer.status === 201 && cache) {
       await cache.invalidate();
     }
+    if (answer.status === 201) {
+      ownWrites.remember(res);
+    }
     return sendAnswer(res, answer);
+  });
+
+  // P12: booking page. Reads are routed to the replica except for the writer's
+  // own reads during the read-your-writes window.
+  app.get('/reservations/:id', async (req, res) => {
+    const routed = await readRouter(ownWrites.choose(req), async bookingService => {
+      const found = await bookingService.findReservation(req.params.id);
+      if (!found) {
+        return problemAnswer(404, 'NotFound', `There is no reservation ${req.params.id}.`);
+      }
+      return jsonAnswer(200, {
+        id: found.id,
+        room: found.room.number ?? found.room.id ?? found.room,
+        checkIn: found.stay.checkIn.toISOString().slice(0, 10),
+        checkOut: found.stay.checkOut.toISOString().slice(0, 10),
+        status: found.status,
+      });
+    });
+    routed.answer.headers[READ_FROM_HEADER] = routed.from;
+    return sendAnswer(res, routed.answer);
   });
 
   // 4. DELETE /reservations/:id
@@ -284,6 +328,9 @@ export function createServer(
 
     if (answer.status === 204 && cache) {
       await cache.invalidate();
+    }
+    if (answer.status === 204) {
+      ownWrites.remember(res);
     }
     return sendAnswer(res, answer);
   });

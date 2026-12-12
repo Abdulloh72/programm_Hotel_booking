@@ -178,3 +178,23 @@ The check "Reservations uses only the public contracts of other modules" failed 
 
 ## Proof
 - Tests: 31 green checks (8 domain behaviour + 3 architecture boundaries + 12 HTTP API/idempotency/retry tests + 5 P09/P11 concurrency & PostgreSQL savepoint tests + 3 P10 S3 resilience tests).
+
+# P12 design notes
+
+## Read replica
+
+- Added a PostgreSQL streaming replica on host port `5436` (internal Docker port `5432`) with a physical replication slot.
+- `GET /reservations/{id}` reads one reservation and returns `Hotel-Read-From: primary|replica`.
+- Availability cache misses route through the read database.
+- Replica connection failures fall back to the primary.
+
+## Read-your-writes
+
+- A successful `POST /reservations` or `DELETE /reservations/:id` sets `hotel-wrote-at`.
+- The cookie keeps the same client on the primary for 5 seconds; otherwise reads use the replica.
+- The router has an injected clock and the window can be changed with `HOTEL_READ_YOUR_WRITES_SECONDS`.
+
+## Proof
+
+- 35 Node tests pass, including booking read-back, behind-replica reads, other-client routing and window expiry.
+- Replica checks: `streaming | async`, `pg_is_in_recovery = t`, and writes on the replica return read-only transaction errors.

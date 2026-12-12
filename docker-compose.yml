@@ -2,6 +2,7 @@
 services:
   db:
     image: postgres:18
+    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB
     environment:
       POSTGRES_DB: hotel
       POSTGRES_USER: hotel
@@ -10,7 +11,36 @@ services:
       - "5435:5432"                  # 5435 avoids local Windows PostgreSQL on 5432
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro # runs once, on the first start
+      - ./db/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - hotel-data:/var/lib/postgresql
+
+  replica:
+    image: postgres:18
+    user: postgres
+    environment:
+      PGPASSWORD: hotel
+    command:
+      - bash
+      - -c
+      - |
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          until pg_basebackup -h db -U hotel -D "$$PGDATA" -R -X stream -S replica --checkpoint=fast; do
+            echo "waiting for db..."
+            rm -rf "$$PGDATA"
+            sleep 1
+          done
+        fi
+        exec postgres
+    ports:
+      - "${HOTEL_REPLICA_PORT:-5436}:5432"
+    depends_on:
+      - db
+    healthcheck:
+      test: pg_isready -U hotel -d hotel
+      interval: 1s
+      retries: 120
+    volumes:
+      - replica-data:/var/lib/postgresql
 
   cache:
     image: redis:8
@@ -19,3 +49,4 @@ services:
 
 volumes:
   hotel-data:
+  replica-data:

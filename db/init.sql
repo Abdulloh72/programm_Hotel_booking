@@ -41,3 +41,6 @@ CREATE TABLE idempotency_keys (
 INSERT INTO rooms (number, type) VALUES
     ('R7', 'Standard'),
     ('R8', 'Deluxe');
+
+-- P12: physical replication slot keeps WAL for a replica that is stopped briefly.
+SELECT pg_create_physical_replication_slot('replica');
