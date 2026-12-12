@@ -10,12 +10,19 @@ import { InMemoryReservationStore } from './src/reservations/internal/store.js';
 import { PostgresReservationStore } from './src/reservations/internal/postgres_store.js';
 import { InMemoryIdempotencyStore } from './src/reservations/internal/idempotency-store.js';
 import { PostgresIdempotencyStore } from './src/reservations/internal/postgres-idempotency-store.js';
+import { InMemoryPaymentService } from './src/payments/internal/in-memory.js';
+import { PostgresPaymentService } from './src/payments/internal/postgres.js';
 import { EmailNotificationSender } from './src/notifications/internal/email.js';
 import { ResilientNotificationSender } from './src/notifications/internal/resilient.js';
 import { createServer, Stats, CountingReservationStore } from './src/api.js';
 import { createClient } from 'redis';
 import { AvailabilityCache, RedisKeyValueStore } from './src/api-cache.js';
 import { ReadFrom, ReadYourWrites } from './src/api-reads.js';
+import {
+  PostgresDecisionLog,
+  PostgresPreparedParticipant,
+  TwoPhaseCommit,
+} from './src/two-phase-commit.js';
 
 const ROOMS = new InMemoryRoomCatalog([
   new Room('R7', 'Standard'),
@@ -37,7 +44,7 @@ function names(rooms) {
 function runDemo() {
   const store         = new InMemoryReservationStore();
   const notifications = new EmailNotificationSender();
-  const service       = new BookingService(ROOMS, store, notifications);
+  const service       = new BookingService(ROOMS, store, new InMemoryPaymentService(), notifications);
 
   console.log(`Free rooms 12-14 Nov:          ${names(service.findFreeRooms(nov(12, 14)))}`);
   console.log(`Maya books R7  12-14 Nov:      ${service.reserve(MAYA, ROOMS[0], nov(12, 14))}`);
@@ -52,7 +59,9 @@ function runDemo() {
 
 async function runRace() {
   const store   = new InMemoryReservationStore();
-  const service = new BookingService(ROOMS, store, new EmailNotificationSender());
+  const service = new BookingService(
+    ROOMS, store, new InMemoryPaymentService(), new EmailNotificationSender()
+  );
   const results = {};
   const stay    = nov(12, 14);
 
@@ -108,6 +117,7 @@ async function startServer() {
     const service = new BookingService(
       roomCatalog,
       new CountingReservationStore(reservationStore, stats),
+      new InMemoryPaymentService(),
       notifications,
       slowStepMs
     );
@@ -117,13 +127,51 @@ async function startServer() {
       from: wanted,
     });
   } else {
-    const pool = new pg.Pool({
+    const hotelDatabase = {
       host: process.env.PGHOST || 'localhost',
       port: Number(process.env.HOTEL_DB_PORT || process.env.PGPORT || 5435),
       database: process.env.PGDATABASE || 'hotel',
       user: process.env.PGUSER || 'hotel',
       password: process.env.PGPASSWORD || 'hotel',
+    };
+    const pool = new pg.Pool(hotelDatabase);
+    pool.on('error', error => console.error('Hotel database pool error:', error));
+    const paymentsPool = new pg.Pool({
+      host: process.env.PGHOST || 'localhost',
+      port: Number(process.env.HOTEL_PAYMENTS_PORT || 5434),
+      database: 'payments',
+      user: process.env.PGUSER || 'hotel',
+      password: process.env.PGPASSWORD || 'hotel',
+      connectionTimeoutMillis: 2000,
     });
+    paymentsPool.on('error', error => console.error('Payments database pool error:', error));
+    const hotelRecoveryPool = new pg.Pool({
+      ...hotelDatabase,
+      max: 2,
+      maxUses: 1,
+      connectionTimeoutMillis: 2000,
+    });
+    const paymentsRecoveryPool = new pg.Pool({
+      host: process.env.PGHOST || 'localhost',
+      port: Number(process.env.HOTEL_PAYMENTS_PORT || 5434),
+      database: 'payments',
+      user: process.env.PGUSER || 'hotel',
+      password: process.env.PGPASSWORD || 'hotel',
+      max: 2,
+      maxUses: 1,
+      connectionTimeoutMillis: 2000,
+    });
+    hotelRecoveryPool.on('error', error => console.error('Hotel recovery pool error:', error));
+    paymentsRecoveryPool.on('error', error => console.error('Payments recovery pool error:', error));
+    const coordinator = new TwoPhaseCommit(
+      new PostgresDecisionLog(hotelRecoveryPool),
+      async () => {
+        if (process.env.HOTEL_CRASH_BETWEEN_PHASES === '1') {
+          console.error('Commit qarori yozildi. COMMIT PREPARED yuborilishidan oldin ilova to‘xtatilmoqda.');
+          process.exit(1);
+        }
+      }
+    );
     roomCatalog = new PostgresRoomCatalog(pool);
     const replica = new pg.Pool({
       host: 'localhost',
@@ -144,6 +192,7 @@ async function startServer() {
     // Commits only when the answer is 2xx; any non-2xx or thrown error rolls back both writes.
     unitOfWork = async work => {
       const client = await pool.connect();
+      const payments = new PostgresPaymentService(paymentsPool);
       let broken = false;
       try {
         await client.query('BEGIN');
@@ -152,16 +201,53 @@ async function startServer() {
         const service = new BookingService(
           roomCatalog,
           new CountingReservationStore(store, stats),
+          payments,
           notifications,
           slowStepMs
         );
-        const answer = await work(service, keys);
-        await client.query(answer.status >= 200 && answer.status < 300 ? 'COMMIT' : 'ROLLBACK');
+        let answer = await work(service, keys);
+        if (answer.status === 201 && payments.takenFor) {
+          const reservationId = payments.takenFor;
+          const participants = [
+            new PostgresPreparedParticipant(
+              'booking', reservationId, client, hotelRecoveryPool
+            ),
+            new PostgresPreparedParticipant(
+              'payment', reservationId, payments.transactionClient, paymentsRecoveryPool
+            ),
+          ];
+          const result = await coordinator.commit(reservationId, participants);
+          if (result === 'Aborted') {
+            await client.query('ROLLBACK');
+            answer = {
+              status: 503,
+              body: {
+                title: 'NotBooked',
+                status: 503,
+                detail: 'Bronni commit qilib bo‘lmadi; bron saqlanmadi.',
+              },
+              headers: { 'Content-Type': 'application/problem+json' },
+            };
+          } else if (result === 'CommitPending') {
+            answer = {
+              status: 503,
+              body: {
+                title: 'CommitPending',
+                status: 503,
+                detail: 'Commit qarori yozilgan, ammo bazalardan biri ishni yakunlamadi. Qayta urinishdan oldin qarorlar jurnalini tekshiring.',
+              },
+              headers: { 'Content-Type': 'application/problem+json' },
+            };
+          }
+        } else {
+          await client.query(answer.status >= 200 && answer.status < 300 ? 'COMMIT' : 'ROLLBACK');
+        }
         return answer;
       } catch (error) {
         await client.query('ROLLBACK').catch(() => { broken = true; });
         throw error;
       } finally {
+        await payments.end();
         client.release(broken);
       }
     };
@@ -174,6 +260,7 @@ async function startServer() {
       const service = new BookingService(
         catalog,
         new CountingReservationStore(store, stats),
+        new InMemoryPaymentService(),
         notifications
       );
       return work(service);

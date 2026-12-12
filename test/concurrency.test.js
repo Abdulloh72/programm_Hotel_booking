@@ -11,6 +11,7 @@ import { Room } from '../src/rooms/index.js';
 import { InMemoryReservationStore } from '../src/reservations/internal/store.js';
 import { PostgresReservationStore } from '../src/reservations/internal/postgres_store.js';
 import { PostgresIdempotencyStore } from '../src/reservations/internal/postgres-idempotency-store.js';
+import { InMemoryPaymentService } from '../src/payments/internal/in-memory.js';
 
 class FakeNotificationSender {
   constructor() {
@@ -26,7 +27,13 @@ test('S2: 100 concurrent guest pairs produce 100 confirmed bookings and 0 double
   const rooms = Array.from({ length: 100 }, (_, i) => new Room(`R${i + 1}`, 'Standard'));
   const store = new InMemoryReservationStore();
   const sender = new FakeNotificationSender();
-  const service = new BookingService(rooms, store, sender, 15);
+  const balances = Object.fromEntries(
+    Array.from({ length: 100 }, (_, i) => [
+      [`a${i}@example.com`, 500],
+      [`b${i}@example.com`, 500],
+    ]).flat()
+  );
+  const service = new BookingService(rooms, store, new InMemoryPaymentService(balances), sender, 15);
   const stay = new DateRange(new Date(2026, 10, 12), new Date(2026, 10, 14));
 
   const pairPromises = rooms.map((room, i) => {
@@ -78,7 +85,9 @@ test('PostgresReservationStore turns exclusion_violation (23P01) into Unavailabl
   const store = new PostgresReservationStore(mockPool);
   const sender = new FakeNotificationSender();
   const room = new Room('R7', 'Standard');
-  const service = new BookingService([room], store, sender, 10);
+  const service = new BookingService(
+    [room], store, new InMemoryPaymentService(), sender, 10
+  );
   const stay = new DateRange(new Date(2026, 10, 12), new Date(2026, 10, 14));
 
   const [maya, omar] = await Promise.all([
@@ -106,7 +115,9 @@ test('PostgresReservationStore rethrows non-conflict database errors', async () 
   };
 
   const store = new PostgresReservationStore(mockPool);
-  const service = new BookingService([new Room('R7', 'Standard')], store, new FakeNotificationSender());
+  const service = new BookingService(
+    [new Room('R7', 'Standard')], store, new InMemoryPaymentService(), new FakeNotificationSender()
+  );
   const stay = new DateRange(new Date(2026, 10, 12), new Date(2026, 10, 14));
 
   await assert.rejects(
@@ -165,7 +176,9 @@ test('P11: PostgresReservationStore retries deadlock (40P01) once inside transac
   };
 
   const store = new PostgresReservationStore(mockClient, { inTransaction: true });
-  const service = new BookingService([new Room('R7', 'Standard')], store, new FakeNotificationSender());
+  const service = new BookingService(
+    [new Room('R7', 'Standard')], store, new InMemoryPaymentService(), new FakeNotificationSender()
+  );
   const stay = new DateRange(new Date(2026, 10, 12), new Date(2026, 10, 14));
 
   const res = await service.reserve(new Guest('Maya', 'maya@example.com'), new Room('R7', 'Standard'), stay);

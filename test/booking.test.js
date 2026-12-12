@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { BookingService, Guest, DateRange } from '../src/reservations/index.js';
 import { Room } from '../src/rooms/index.js';
 import { InMemoryReservationStore } from '../src/reservations/internal/store.js';
+import { InMemoryPaymentService } from '../src/payments/internal/in-memory.js';
 import { SmsNotificationSender } from '../src/notifications/internal/sms.js';
 
 // ── Test fake sender ──────────────────────────────────────────────────────────
@@ -44,16 +45,18 @@ function nov(checkIn, checkOut) {
 function newService(failingSender = false) {
   const store   = new InMemoryReservationStore();
   const sender  = new FakeNotificationSender(failingSender);
-  const service = new BookingService([R7, R8], store, sender);
-  return [service, store, sender];
+  const payments = new InMemoryPaymentService();
+  const service = new BookingService([R7, R8], store, payments, sender);
+  return [service, store, sender, payments];
 }
 
 // ── 8 Tests ───────────────────────────────────────────────────────────────────
 
 test('Maya gets R7 when it is free', () => {
-  const [service] = newService();
+  const [service, , , payments] = newService();
   const result = service.reserve(MAYA, R7, nov(12, 14));
   assert.strictEqual(String(result), 'Accepted R101');
+  assert.strictEqual(payments.balances.get(MAYA.email), 260);
 });
 
 test('Omar is refused when a night is shared', () => {
@@ -75,6 +78,13 @@ test('check-out must be after check-in', () => {
   const [service, store] = newService();
   const result = service.reserve(OMAR, R8, nov(15, 15));
   assert.strictEqual(String(result), 'InvalidDates');
+  assert.strictEqual(store.count(), 0);
+});
+
+test('a guest without enough money is declined before a reservation is saved', () => {
+  const [service, store] = newService();
+  const result = service.reserve(new Guest('Ali', 'ali@example.com'), R7, nov(12, 14));
+  assert.strictEqual(String(result), 'DepositDeclined');
   assert.strictEqual(store.count(), 0);
 });
 
@@ -105,7 +115,9 @@ test('a failed confirmation keeps the booking', () => {
 
 test('sms confirmations need no change to booking service', () => {
   const sms     = new SmsNotificationSender();
-  const service = new BookingService([R7, R8], new InMemoryReservationStore(), sms);
+  const service = new BookingService(
+    [R7, R8], new InMemoryReservationStore(), new InMemoryPaymentService(), sms
+  );
   service.reserve(MAYA, R7, nov(12, 14));
   assert.strictEqual(sms.sent, 1);
 });

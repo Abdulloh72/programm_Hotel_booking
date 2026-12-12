@@ -44,3 +44,10 @@ INSERT INTO rooms (number, type) VALUES
 
 -- P12: physical replication slot keeps WAL for a replica that is stopped briefly.
 SELECT pg_create_physical_replication_slot('replica');
+
+-- P12b: koordinator ishdan chiqqandan keyin tayyor tranzaksiyalarni yakunlash uchun doimiy qarorlar jurnali.
+CREATE TABLE decisions (
+    reservation_id text PRIMARY KEY,
+    decision text NOT NULL CHECK (decision IN ('commit', 'abort')),
+    decided_at timestamptz NOT NULL DEFAULT now()
+);

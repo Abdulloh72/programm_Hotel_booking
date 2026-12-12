@@ -198,3 +198,9 @@ The check "Reservations uses only the public contracts of other modules" failed 
 
 - 35 Node tests pass, including booking read-back, behind-replica reads, other-client routing and window expiry.
 - Replica checks: `streaming | async`, `pg_is_in_recovery = t`, and writes on the replica return read-only transaction errors.
+
+## P12b: ikki bosqichli commit
+
+- Mehmonxona va to‘lov bazalarida alohida tranzaksiyalar tayyorlanadi. Keyin koordinator ikkinchi bosqichdan oldin mehmonxona bazasidagi qarorlar jadvaliga `commit` yozadi.
+- Ishtirokchilardan biri rozi bo‘lmasa, `abort` qarori yozilib, tayyorlangan tranzaksiyalar rollback qilinadi. Doimiy qarorni yozib bo‘lmasa, koordinator taxmin qilish o‘rniga `DecisionNotWritten` xatosini chiqarib, tayyor ishlarni tekshirish uchun qoldiradi.
+- Ikkinchi bosqich har bir ishtirokchini mustaqil yakunlashga urinadi. `COMMIT PREPARED` bajarilmasa, `CommitPending` qaytarilib, tiklash qarorlar jurnaliga tayanadi.

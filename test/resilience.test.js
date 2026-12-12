@@ -12,6 +12,7 @@ import { Room } from '../src/rooms/index.js';
 import { InMemoryReservationStore } from '../src/reservations/internal/store.js';
 import { EmailNotificationSender } from '../src/notifications/internal/email.js';
 import { ResilientNotificationSender, CircuitState } from '../src/notifications/internal/resilient.js';
+import { InMemoryPaymentService } from '../src/payments/internal/in-memory.js';
 
 function nov(checkIn, checkOut) {
   return new DateRange(new Date(2026, 10, checkIn), new Date(2026, 10, checkOut));
@@ -28,7 +29,9 @@ test('S3: hanging email provider times out quickly without losing the booking', 
 
   const resilient = new ResilientNotificationSender(hangingSender, { timeoutMs: 25 });
   const store = new InMemoryReservationStore();
-  const service = new BookingService([new Room('R7', 'Standard')], store, resilient);
+  const service = new BookingService(
+    [new Room('R7', 'Standard')], store, new InMemoryPaymentService(), resilient
+  );
 
   const result = await service.reserve(
     new Guest('Maya', 'maya@example.com'),
@@ -64,7 +67,10 @@ test('S3: circuit breaker opens during outage, keeps 0 lost bookings, and counts
 
   const rooms = Array.from({ length: 20 }, (_, i) => new Room(`R${i + 1}`, 'Standard'));
   const store = new InMemoryReservationStore();
-  const service = new BookingService(rooms, store, resilient);
+  const balances = Object.fromEntries(
+    Array.from({ length: 20 }, (_, i) => [`guest${i}@example.com`, 500])
+  );
+  const service = new BookingService(rooms, store, new InMemoryPaymentService(balances), resilient);
 
   for (let i = 0; i < 20; i++) {
     const result = await service.reserve(
@@ -108,7 +114,7 @@ test('S3: circuit recovers after cooldown and retryFailed() delivers queued conf
   const r7 = new Room('R7', 'Standard');
   const r8 = new Room('R8', 'Deluxe');
   const store = new InMemoryReservationStore();
-  const service = new BookingService([r7, r8], store, resilient);
+  const service = new BookingService([r7, r8], store, new InMemoryPaymentService(), resilient);
 
   // Two failures trip the circuit to OPEN
   await service.reserve(new Guest('Maya', 'maya@example.com'), r7, nov(12, 14));

@@ -11,6 +11,10 @@ export class DateRange {
     return this.checkOut > this.checkIn;
   }
 
+  nights() {
+    return Math.round((this.checkOut - this.checkIn) / 86400000);
+  }
+
   overlaps(other) {
     return this.checkIn < other.checkOut && other.checkIn < this.checkOut;
   }

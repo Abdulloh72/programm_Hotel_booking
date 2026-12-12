@@ -2,7 +2,7 @@
 services:
   db:
     image: postgres:18
-    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB
+    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB -c max_prepared_transactions=10
     environment:
       POSTGRES_DB: hotel
       POSTGRES_USER: hotel
@@ -30,7 +30,7 @@ services:
             sleep 1
           done
         fi
-        exec postgres
+        exec postgres -c max_prepared_transactions=10
     ports:
       - "${HOTEL_REPLICA_PORT:-5436}:5432"
     depends_on:
@@ -42,6 +42,19 @@ services:
     volumes:
       - replica-data:/var/lib/postgresql
 
+  payments:
+    image: postgres:18
+    command: postgres -c max_prepared_transactions=10
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_USER: hotel
+      POSTGRES_PASSWORD: hotel # for your laptop only
+    ports:
+      - "${HOTEL_PAYMENTS_PORT:-5434}:5432"
+    volumes:
+      - ./db/payments.sql:/docker-entrypoint-initdb.d/payments.sql:ro
+      - payments-data:/var/lib/postgresql
+
   cache:
     image: redis:8
     ports:
@@ -50,3 +63,4 @@ services:
 volumes:
   hotel-data:
   replica-data:
+  payments-data:

@@ -19,6 +19,8 @@ import { EmailNotificationSender } from '../src/notifications/internal/email.js'
 import { ResilientNotificationSender } from '../src/notifications/internal/resilient.js';
 import { ReadFrom, ReadYourWrites, READ_FROM_HEADER } from '../src/api-reads.js';
 import { InMemoryIdempotencyStore } from '../src/reservations/internal/idempotency-store.js';
+import { InMemoryPaymentService } from '../src/payments/internal/in-memory.js';
+import { PaymentStatus } from '../src/payments/index.js';
 
 class InMemoryKeyValueStore {
   #values = new Map();
@@ -39,6 +41,7 @@ class InMemoryKeyValueStore {
 function setupApp(slowStepMs = 0, notifications = new EmailNotificationSender(), {
   replicaIsBehind = false,
   now = Date.now,
+  payments = new InMemoryPaymentService(),
 } = {}) {
   const catalog = new InMemoryRoomCatalog([
     new Room('R7', 'Standard'),
@@ -47,10 +50,10 @@ function setupApp(slowStepMs = 0, notifications = new EmailNotificationSender(),
   const store = new InMemoryReservationStore();
   const stats = new Stats();
   const countingStore = new CountingReservationStore(store, stats);
-  const service = new BookingService(catalog.all(), countingStore, notifications, slowStepMs);
+  const service = new BookingService(catalog.all(), countingStore, payments, notifications, slowStepMs);
   const replica = replicaIsBehind
     ? new BookingService(catalog.all(), new CountingReservationStore(
-      new InMemoryReservationStore(), stats), notifications)
+      new InMemoryReservationStore(), stats), new InMemoryPaymentService(), notifications)
     : service;
   const cache = new AvailabilityCache(new InMemoryKeyValueStore());
   const reads = async (wanted, work) =>
@@ -58,7 +61,7 @@ function setupApp(slowStepMs = 0, notifications = new EmailNotificationSender(),
   const ownWrites = new ReadYourWrites(now, 5);
   const server = createServer(service, catalog, stats, cache,
     new InMemoryIdempotencyStore(), reads, ownWrites);
-  return { server, service, store, stats, cache };
+  return { server, service, store, stats, cache, payments };
 }
 
 describe('Hotel Booking API', () => {
@@ -110,6 +113,56 @@ describe('Hotel Booking API', () => {
     assert.strictEqual(res2.status, 409);
     const err = res2.data;
     assert.strictEqual(err.error, 'Unavailable');
+  });
+
+  test('a deposit shortfall returns 402 without saving the reservation', async () => {
+    const app = setupApp();
+    const srv = app.server;
+    await new Promise(resolve => srv.listen(0, resolve));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const res = await client.post(`${url}/reservations`, {
+        guest: { name: 'Ali', email: 'ali@example.com' },
+        roomNumber: 'R7',
+        checkIn: '2026-11-12',
+        checkOut: '2026-11-14',
+      });
+
+      assert.strictEqual(res.status, 402);
+      assert.strictEqual(res.data.title, 'DepositDeclined');
+      assert.strictEqual(res.data.status, 402);
+      assert.strictEqual(app.store.count(), 0);
+      assert.strictEqual(app.payments.balances.get('ali@example.com'), 100);
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+    }
+  });
+
+  test('an unavailable payments database returns 503 and does not book', async () => {
+    const payments = {
+      takeDeposit: () => PaymentStatus.UNAVAILABLE,
+    };
+    const app = setupApp(0, undefined, { payments });
+    const srv = app.server;
+    await new Promise(resolve => srv.listen(0, resolve));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const res = await client.post(`${url}/reservations`, {
+        guest: { name: 'Maya', email: 'maya@example.com' },
+        roomNumber: 'R7',
+        checkIn: '2026-11-12',
+        checkOut: '2026-11-14',
+      });
+
+      assert.strictEqual(res.status, 503);
+      assert.strictEqual(res.data.title, 'NotBooked');
+      assert.strictEqual(res.data.status, 503);
+      assert.strictEqual(app.store.count(), 0);
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+    }
   });
 
   test('wrong dates 400: checkOut must be after checkIn', async () => {
@@ -408,6 +461,7 @@ describe('Hotel Booking API', () => {
       assert.strictEqual(retry.status, 201);
       assert.deepStrictEqual(retry.data, first.data);
       assert.strictEqual(app.store.count(), 1, 'the retry did not book again');
+      assert.strictEqual(app.payments.balances.get('maya@example.com'), 260);
     } finally {
       await new Promise(resolve => srv.close(resolve));
     }

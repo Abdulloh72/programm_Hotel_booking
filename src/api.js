@@ -257,6 +257,12 @@ export function createServer(
         if (result.outcome === 'Unavailable') {
           return jsonAnswer(409, { error: 'Unavailable' });
         }
+        if (result.outcome === 'DepositDeclined') {
+          return problemAnswer(402, 'DepositDeclined', 'The deposit for this stay was declined.');
+        }
+        if (result.outcome === 'PaymentsUnavailable') {
+          return problemAnswer(503, 'NotBooked', 'The payments database did not answer; the reservation was not made.');
+        }
         return jsonAnswer(400, { error: 'InvalidDates' });
       };
 

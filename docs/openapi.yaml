@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: Hotel Booking API
   description: Public HTTP API for the hotel booking modular monolith.
-  version: 1.4.0
+  version: 1.5.0
 servers:
   - url: http://localhost:5080
     description: Local development server
@@ -86,7 +86,8 @@ paths:
 
   /reservations:
     post:
-      summary: Reserve a free room
+      summary: Reserve a free room and take a deposit
+      description: Depozit har kecha uchun 120 EUR. Bron faqat to‘lov va bron yozuvlari commit qilingandagina tasdiqlanadi.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -126,6 +127,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: Mehmonning hisobida depozit uchun yetarli mablag‘ yo‘q.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: To‘lov bajarilmadi yoki commit qarorini tiklash hali yakunlanmagan.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '422':
           $ref: '#/components/responses/Problem'
           description: IdempotencyKeyReused when the Idempotency-Key was already used for a different request.
@@ -293,13 +306,13 @@ components:
       properties:
         title:
           type: string
-          example: "IdempotencyKeyReused"
+          example: "DepositDeclined"
         status:
           type: integer
           example: 422
         detail:
           type: string
-          example: "This key was used for a different request."
+          example: "The deposit for this stay was declined."
 
   responses:
     Problem:
