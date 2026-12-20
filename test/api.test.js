@@ -345,6 +345,8 @@ describe('Hotel Booking API', () => {
         checkIn: '2026-11-12',
         checkOut: '2026-11-14',
         status: 'Confirmed',
+        specialRequest: null,
+        version: {},
       });
 
       const missing = await client.get(`${url}/reservations/R999`);

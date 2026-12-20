@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: Hotel Booking API
   description: Public HTTP API for the hotel booking modular monolith.
-  version: 1.5.0
+  version: 1.6.0
 servers:
   - url: http://localhost:5080
     description: Local development server
@@ -87,7 +87,7 @@ paths:
   /reservations:
     post:
       summary: Reserve a free room and take a deposit
-      description: Depozit har kecha uchun 120 EUR. Bron faqat to‘lov va bron yozuvlari commit qilingandagina tasdiqlanadi.
+      description: Depozit har kecha uchun 120 EUR. Saga avval xonani Pending holatda ushlab turadi, card company'dan idempotent to‘lov oladi, so‘ng bron va outbox xabarini bitta hotel-DB tranzaksiyasida tasdiqlaydi.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -95,7 +95,7 @@ paths:
           schema:
             type: string
           example: k-7f3a
-          description: Made by the client once per booking intention and sent unchanged on every attempt. A repeat with the same key and the same body answers the first 201 again and books nothing; without the header the endpoint behaves as before.
+          description: Made by the client once per booking intention and sent unchanged on every attempt. A completed retry with the same key and body returns the original result; a retry while processing gets 409 BookingInProgress, and reusing a key for another body gets 422.
       requestBody:
         required: true
         content:
@@ -122,11 +122,14 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: Room is unavailable (clash detected)
+          description: Room unavailable or the same keyed booking is still processing.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '402':
           description: Mehmonning hisobida depozit uchun yetarli mablag‘ yo‘q.
           content:
@@ -134,7 +137,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '503':
-          description: To‘lov bajarilmadi yoki commit qarorini tiklash hali yakunlanmagan.
+          description: Depozit holati tasdiqlanmadi; kompensatsiya qayta urinilmoqda.
           content:
             application/problem+json:
               schema:
@@ -157,7 +160,7 @@ paths:
             example: R101
       responses:
         "200":
-          description: The reservation, Confirmed or Cancelled.
+          description: The reservation, which may be Pending, Confirmed or Cancelled.
           headers:
             Hotel-Read-From:
               description: The database that answered, primary or replica.
@@ -204,6 +207,51 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /reservations/{id}/special-request:
+    put:
+      operationId: editSpecialRequest
+      summary: Edit a reservation's special request with a version vector
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            example: R101
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpecialRequestEdit'
+            example:
+              specialRequest: "Baby cot"
+              basedOn: {}
+      responses:
+        '200':
+          description: Edit applied; returns the new version vector.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpecialRequestState'
+        '400':
+          description: Invalid text or version vector, including a counter from the future.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Reservation not found or not confirmed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Stale copy or incomparable edit clash.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
 
 components:
   schemas:
@@ -266,7 +314,7 @@ components:
 
     ReservationDetails:
       type: object
-      required: [id, room, checkIn, checkOut, status]
+      required: [id, room, checkIn, checkOut, status, specialRequest, version]
       properties:
         id:
           type: string
@@ -282,7 +330,47 @@ components:
           format: date
         status:
           type: string
-          enum: [Confirmed, Cancelled]
+          enum: [Pending, Confirmed, Cancelled]
+        specialRequest:
+          type: string
+          nullable: true
+          maxLength: 200
+        version:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+            maximum: 2147483647
+
+    SpecialRequestEdit:
+      type: object
+      required: [specialRequest, basedOn]
+      properties:
+        specialRequest:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 200
+        basedOn:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+            maximum: 2147483647
+
+    SpecialRequestState:
+      type: object
+      required: [id, specialRequest, version]
+      properties:
+        id:
+          type: string
+        specialRequest:
+          type: string
+          nullable: true
+        version:
+          type: object
+          additionalProperties:
+            type: integer
 
     ErrorResponse:
       type: object

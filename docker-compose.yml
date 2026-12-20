@@ -2,7 +2,7 @@
 services:
   db:
     image: postgres:18
-    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB -c max_prepared_transactions=10
+    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB
     environment:
       POSTGRES_DB: hotel
       POSTGRES_USER: hotel
@@ -30,7 +30,7 @@ services:
             sleep 1
           done
         fi
-        exec postgres -c max_prepared_transactions=10
+        exec postgres
     ports:
       - "${HOTEL_REPLICA_PORT:-5436}:5432"
     depends_on:
@@ -44,7 +44,7 @@ services:
 
   payments:
     image: postgres:18
-    command: postgres -c max_prepared_transactions=10
+    command: postgres
     environment:
       POSTGRES_DB: payments
       POSTGRES_USER: hotel
@@ -58,9 +58,22 @@ services:
   cache:
     image: redis:8
     ports:
-      - "6380:6379"                  # P08: copies of search answers, nothing that must survive (6380 avoids host 6379 clash)
+      - "6381:6379"                  # P08 cache: disposable copies of search answers
+
+  broker:
+    image: redis:8
+    command: redis-server --appendonly yes --appendfsync always
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: redis-cli ping
+      interval: 1s
+      retries: 120
+    volumes:
+      - broker-data:/data
 
 volumes:
   hotel-data:
   replica-data:
   payments-data:
+  broker-data:

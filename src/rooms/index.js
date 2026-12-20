@@ -6,6 +6,7 @@
 //   all()         every room the hotel sells
 //
 // From P07 the rooms come from a database.
+// FrontDesk.inService(room) reports whether the room can be held or confirmed.
 
 export class Room {
   constructor(number, type) {

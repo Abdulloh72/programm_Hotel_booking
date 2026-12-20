@@ -43,4 +43,11 @@ export class PostgresIdempotencyStore {
   async release(key) {
     await this.#db.query('DELETE FROM idempotency_keys WHERE key = $1;', [key]);
   }
+
+  async releaseFor(reservationId) {
+    await this.#db.query(
+      'DELETE FROM idempotency_keys WHERE reservation_id = $1;',
+      [reservationId]
+    );
+  }
 }

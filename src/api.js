@@ -9,6 +9,10 @@ import { InMemoryIdempotencyStore } from './reservations/internal/idempotency-st
 import { Room } from './rooms/index.js';
 import { ReadFrom, ReadYourWrites, READ_FROM_HEADER } from './api-reads.js';
 
+const SPECIAL_REQUEST_LIMIT = 200;
+const MAX_COUNTER = 2147483647;
+const EDIT_DETAIL = 'specialRequest must be null or a non-empty string of at most 200 characters, and basedOn must be an object of non-negative int32 counters.';
+
 // The four counters of GET /stats. Node.js runs one request's code at a time, so ++ is exact.
 export class Stats {
   searches = 0;
@@ -68,6 +72,21 @@ export class CountingReservationStore {
     this.#stats.databaseQueries++;
     return this.#store.countConfirmed(room, stay);
   }
+
+  lockSpecialRequest(reservationId) {
+    this.#stats.databaseQueries++;
+    return this.#store.lockSpecialRequest(reservationId);
+  }
+
+  writeSpecialRequest(reservationId, text, version) {
+    this.#stats.databaseQueries++;
+    return this.#store.writeSpecialRequest(reservationId, text, version);
+  }
+
+  keepClash(reservationId, kept, otherText, otherVersion) {
+    this.#stats.databaseQueries++;
+    return this.#store.keepClash(reservationId, kept, otherText, otherVersion);
+  }
 }
 
 async function resolveAllRooms(roomCatalog, bookingService) {
@@ -112,6 +131,76 @@ function emptyAnswer(status) {
   return { status, body: undefined, headers: {} };
 }
 
+function parseEdit(body) {
+  if (
+    typeof body !== 'object' ||
+    body === null ||
+    !Object.hasOwn(body, 'specialRequest') ||
+    !Object.hasOwn(body, 'basedOn')
+  ) return null;
+
+  const { specialRequest, basedOn } = body;
+  if (
+    specialRequest !== null &&
+    (typeof specialRequest !== 'string' || specialRequest.length === 0 || [...specialRequest].length > SPECIAL_REQUEST_LIMIT)
+  ) return null;
+  if (
+    typeof basedOn !== 'object' ||
+    basedOn === null ||
+    Array.isArray(basedOn) ||
+    !Object.values(basedOn).every(
+      count => Number.isInteger(count) && count >= 0 && count <= MAX_COUNTER
+    )
+  ) return null;
+  return { text: specialRequest, basedOn };
+}
+
+function editToHttp(edit, reservationId) {
+  if (edit.outcome === 'Applied') {
+    return jsonAnswer(200, {
+      id: reservationId,
+      specialRequest: edit.text,
+      version: edit.version,
+    });
+  }
+  if (edit.outcome === 'Stale') {
+    return problemAnswer(409, 'VersionStale', 'Your copy is older than the reservation: read it again, then make your change.');
+  }
+  if (edit.outcome === 'Clash') {
+    return problemAnswer(409, 'EditClash', 'This change and the reservation were edited independently. Both are kept for the front desk to resolve.');
+  }
+  if (edit.outcome === 'Ahead') {
+    return problemAnswer(400, 'InvalidRequest', 'basedOn counts changes on machine A that machine A never made.');
+  }
+  return problemAnswer(404, 'NotFound', `There is no confirmed reservation ${reservationId}.`);
+}
+
+function sagaAnswerToHttp(result) {
+  if (result.keyReused) {
+    return problemAnswer(422, 'IdempotencyKeyReused', 'This key was used for a different request.');
+  }
+  if (result.inProgress) {
+    const answer = problemAnswer(409, 'BookingInProgress', 'This booking is still being processed. Try again shortly.');
+    answer.headers['Retry-After'] = '1';
+    return answer;
+  }
+  if (result.refused === 'InvalidDates') return jsonAnswer(400, { error: 'InvalidDates' });
+  if (result.refused === 'Unavailable') return jsonAnswer(409, { error: 'Unavailable' });
+  if (result.outcome === 'Booked') {
+    return jsonAnswer(201, { id: result.reservationId, status: 'Confirmed' });
+  }
+  if (result.outcome === 'DepositDeclined') {
+    return problemAnswer(402, 'DepositDeclined', 'The card company declined the deposit for this stay. Nothing was taken.');
+  }
+  if (result.outcome === 'RoomWithdrawn') {
+    return problemAnswer(409, 'RoomWithdrawn', 'The room was taken out of service after the deposit was charged; the charge was refunded or needs attention.');
+  }
+  if (result.outcome === 'DepositUnconfirmed') {
+    return problemAnswer(503, 'DepositUnconfirmed', 'The card company did not confirm the charge; the booking was released and compensation is being retried.');
+  }
+  return problemAnswer(503, 'NotBooked', 'The booking could not be completed.');
+}
+
 function sendAnswer(res, answer) {
   for (const [header, value] of Object.entries(answer.headers || {})) {
     res.setHeader(header, value);
@@ -129,7 +218,8 @@ export function createServer(
   cache = null,
   idempotencyStore = new InMemoryIdempotencyStore(),
   reads = null,
-  ownWrites = new ReadYourWrites(Date.now, 5)
+  ownWrites = new ReadYourWrites(Date.now, 5),
+  saga = null
 ) {
   const runInUnitOfWork = typeof bookingServiceOrUnitOfWork === 'function'
     ? bookingServiceOrUnitOfWork
@@ -237,12 +327,21 @@ export function createServer(
 
     const key = req.get('Idempotency-Key');
     const hash = requestHash(guestData.name, guestData.email, roomNumber, inStr, outStr);
+    const allRooms = await resolveAllRooms(roomCatalog, null);
+    const room = allRooms.find(r => (r.number ?? r.id) === roomNumber) || new Room(roomNumber, 'Standard');
+    const guest = new Guest(guestData.name, guestData.email);
 
-    const answer = await runInUnitOfWork(async (bookingService, keys) => {
-      const allRooms = await resolveAllRooms(roomCatalog, bookingService);
-      const room = allRooms.find(r => (r.number ?? r.id) === roomNumber) || new Room(roomNumber, 'Standard');
-      const guest = new Guest(guestData.name, guestData.email);
-
+    let answer;
+    if (saga) {
+      const result = await saga.book(
+        guest,
+        room,
+        stay,
+        { key: key ?? null, requestHash: hash }
+      );
+      answer = sagaAnswerToHttp(result);
+    } else {
+      answer = await runInUnitOfWork(async (bookingService, keys) => {
       const toAnswer = result => {
         if (result.outcome === 'Accepted') {
           const responseBody = {
@@ -291,9 +390,10 @@ export function createServer(
         await keys.release(key);
       }
       return toAnswer(booking);
-    });
+      });
+    }
 
-    if (answer.status === 201 && cache) {
+    if (answer.status === 201 && cache && !saga) {
       await cache.invalidate();
     }
     if (answer.status === 201) {
@@ -316,6 +416,8 @@ export function createServer(
         checkIn: found.stay.checkIn.toISOString().slice(0, 10),
         checkOut: found.stay.checkOut.toISOString().slice(0, 10),
         status: found.status,
+        specialRequest: found.specialRequest ?? null,
+        version: found.version ?? {},
       });
     });
     routed.answer.headers[READ_FROM_HEADER] = routed.from;
@@ -338,6 +440,19 @@ export function createServer(
     if (answer.status === 204) {
       ownWrites.remember(res);
     }
+    return sendAnswer(res, answer);
+  });
+
+  app.put('/reservations/:id/special-request', async (req, res) => {
+    const edit = parseEdit(req.body);
+    if (edit === null) return sendAnswer(res, problemAnswer(400, 'InvalidRequest', EDIT_DETAIL));
+    const answer = await runInUnitOfWork(async bookingService =>
+      editToHttp(
+        await bookingService.editSpecialRequest(req.params.id, edit.text, edit.basedOn),
+        req.params.id
+      )
+    );
+    if (answer.status === 200) ownWrites.remember(res);
     return sendAnswer(res, answer);
   });
 

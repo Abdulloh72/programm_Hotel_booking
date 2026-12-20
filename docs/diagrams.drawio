@@ -357,4 +357,104 @@
     </mxGraphModel>
   </diagram>
 
+  <!-- ═══════════════════════════════════════════════════════════════
+       Service boundaries (P13)
+  ════════════════════════════════════════════════════════════════════ -->
+  <diagram id="service-boundaries" name="Service boundaries">
+    <mxGraphModel dx="1200" dy="800" grid="1" gridSize="10" guides="1"
+                  tooltips="1" connect="1" arrows="1" fold="1" page="1"
+                  pageScale="1" pageWidth="1169" pageHeight="827" math="0" shadow="0">
+      <root>
+        <mxCell id="sb-0"/>
+        <mxCell id="sb-1" parent="sb-0"/>
+
+        <!-- Booking Team Capabilities -->
+        <mxCell id="sb-sell" value="&lt;b&gt;Sell each room once&lt;/b&gt;&lt;br&gt;Owner: booking team&lt;hr&gt;rooms, reservations, saga_runs,&lt;br&gt;idempotency_keys, clashes"
+                style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;align=center;"
+                vertex="1" parent="sb-1">
+          <mxGeometry x="60" y="80" width="240" height="120" as="geometry"/>
+        </mxCell>
+
+        <mxCell id="sb-pay" value="&lt;b&gt;Take and refund deposits&lt;/b&gt;&lt;br&gt;Owner: booking team&lt;hr&gt;none (saga_runs keeps charge_id)"
+                style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;align=center;"
+                vertex="1" parent="sb-1">
+          <mxGeometry x="60" y="260" width="240" height="100" as="geometry"/>
+        </mxCell>
+
+        <mxCell id="sb-outbox" value="&lt;b&gt;Remember an email is owed&lt;/b&gt;&lt;br&gt;Owner: booking team&lt;hr&gt;outbox"
+                style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;align=center;"
+                vertex="1" parent="sb-1">
+          <mxGeometry x="380" y="80" width="220" height="100" as="geometry"/>
+        </mxCell>
+
+        <!-- External: Card Company -->
+        <mxCell id="sb-card" value="&lt;b&gt;Card company&lt;/b&gt;&lt;br&gt;(external)&lt;hr&gt;accounts, charges"
+                style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;align=center;"
+                vertex="1" parent="sb-1">
+          <mxGeometry x="380" y="260" width="220" height="100" as="geometry"/>
+        </mxCell>
+
+        <!-- Broker -->
+        <mxCell id="sb-broker" value="&lt;b&gt;Broker&lt;/b&gt;&lt;hr&gt;stream: notes"
+                style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;align=center;"
+                vertex="1" parent="sb-1">
+          <mxGeometry x="670" y="80" width="160" height="100" as="geometry"/>
+        </mxCell>
+
+        <!-- Marketing Team Capability -->
+        <mxCell id="sb-notify" value="&lt;b&gt;Tell the guest&lt;/b&gt;&lt;br&gt;Owner: marketing team&lt;hr&gt;emails (currently in hotel DB!)"
+                style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;align=center;"
+                vertex="1" parent="sb-1">
+          <mxGeometry x="900" y="80" width="220" height="100" as="geometry"/>
+        </mxCell>
+
+        <!-- Wrong side of the line: emails table -->
+        <mxCell id="sb-emails-wrong" value="&lt;b&gt;emails table&lt;/b&gt;&lt;br&gt;(in booking team's hotel DB)"
+                style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;align=center;"
+                vertex="1" parent="sb-1">
+          <mxGeometry x="380" y="420" width="220" height="70" as="geometry"/>
+        </mxCell>
+
+        <!-- Calls (solid arrows) -->
+        <mxCell id="sb-call-1" value="deposit / refund (call)"
+                style="endArrow=classic;html=1;strokeWidth=2;"
+                edge="1" parent="sb-1" source="sb-sell" target="sb-pay">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <mxCell id="sb-call-2" value="charge / void (call)"
+                style="endArrow=classic;html=1;strokeWidth=2;"
+                edge="1" parent="sb-1" source="sb-pay" target="sb-card">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <mxCell id="sb-tx-1" value="same commit"
+                style="endArrow=classic;html=1;strokeWidth=1;"
+                edge="1" parent="sb-1" source="sb-sell" target="sb-outbox">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <!-- Events (dashed arrows) -->
+        <mxCell id="sb-evt-1" value="note (event)"
+                style="endArrow=classic;html=1;dashed=1;strokeWidth=2;"
+                edge="1" parent="sb-1" source="sb-outbox" target="sb-broker">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <mxCell id="sb-evt-2" value="guest email, room, dates (event)"
+                style="endArrow=classic;html=1;dashed=1;strokeWidth=2;"
+                edge="1" parent="sb-1" source="sb-broker" target="sb-notify">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <!-- Red line marking wrong side -->
+        <mxCell id="sb-wrong-edge" value="wrong side of the line"
+                style="endArrow=classic;html=1;dashed=1;strokeColor=#b85450;strokeWidth=2;fontColor=#b85450;"
+                edge="1" parent="sb-1" source="sb-emails-wrong" target="sb-notify">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+
 </mxfile>

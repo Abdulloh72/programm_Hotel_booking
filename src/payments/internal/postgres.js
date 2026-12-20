@@ -1,4 +1,4 @@
-import { PaymentStatus } from '../index.js';
+import { ChargeStatus, RefundStatus } from '../index.js';
 
 const CONNECTION_ERRORS = new Set([
   'ECONNREFUSED',
@@ -9,6 +9,7 @@ const CONNECTION_ERRORS = new Set([
   '57P01',
   '57P02',
   '57P03',
+  '57014',
 ]);
 
 function isConnectionError(error) {
@@ -19,53 +20,139 @@ function isConnectionError(error) {
   return Array.isArray(error.errors) && error.errors.some(isConnectionError);
 }
 
-export class PostgresPaymentService {
+function chargeStatus(kind) {
+  return kind === 'charge' ? ChargeStatus.Charged : ChargeStatus.Declined;
+}
+
+export class PostgresCardCompany {
   #pool;
-  #client = null;
-  #takenFor = null;
 
   constructor(pool) {
     this.#pool = pool;
   }
 
-  get takenFor() {
-    return this.#takenFor;
-  }
-
-  get transactionClient() {
-    return this.#client;
-  }
-
-  async takeDeposit(reservationId, email, amount) {
+  async charge(requestId, reservationId, guestEmail, amount) {
+    let client;
+    let broken = false;
     try {
-      this.#client = await this.#pool.connect();
-      this.#client.on('error', () => {});
-      await this.#client.query('BEGIN');
-      const result = await this.#client.query(
+      client = await this.#pool.connect();
+      await client.query('BEGIN');
+      const existing = await client.query(
+        'SELECT kind FROM charges WHERE request_id = $1',
+        [requestId]
+      );
+      if (existing.rows.length) {
+        await client.query('COMMIT');
+        return chargeStatus(existing.rows[0].kind);
+      }
+
+      const debit = await client.query(
         `UPDATE accounts
          SET balance = balance - $1
-         WHERE guest_email = $2 AND balance >= $1
+         WHERE guest_email = $2 AND balance >= $1 AND closed = false
          RETURNING guest_email`,
-        [amount, email]
+        [amount, guestEmail]
       );
-      if (result.rowCount === 0) return PaymentStatus.DECLINED;
-      await this.#client.query(
-        `INSERT INTO payments (reservation_id, guest_email, amount)
-         VALUES ($1, $2, $3)`,
-        [reservationId, email, amount]
+      const kind = debit.rowCount === 1 ? 'charge' : 'declined';
+      await client.query(
+        `INSERT INTO charges (request_id, reservation_id, guest_email, kind, amount)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [requestId, reservationId, guestEmail, kind, kind === 'charge' ? amount : 0]
       );
-      this.#takenFor = reservationId;
-      return PaymentStatus.PAID;
+      await client.query('COMMIT');
+      return chargeStatus(kind);
     } catch (error) {
-      if (isConnectionError(error)) return PaymentStatus.UNAVAILABLE;
+      broken = isConnectionError(error);
+      if (client) await client.query('ROLLBACK').catch(() => { broken = true; });
+      if (error?.code === '23505') {
+        const recorded = await this.#findKind(requestId, client);
+        if (recorded) return chargeStatus(recorded);
+      }
+      if (isConnectionError(error)) return ChargeStatus.Unavailable;
       throw error;
+    } finally {
+      if (client) client.release(broken);
     }
   }
 
-  async end() {
-    if (!this.#client) return;
-    const client = this.#client;
-    this.#client = null;
-    client.release(true);
+  async refund(requestId, chargeRequest, reservationId, guestEmail, amount) {
+    let client;
+    let broken = false;
+    try {
+      client = await this.#pool.connect();
+      await client.query('BEGIN');
+
+      const previousRefund = await client.query(
+        'SELECT kind FROM charges WHERE request_id = $1',
+        [requestId]
+      );
+      if (previousRefund.rows.length) {
+        await client.query('COMMIT');
+        return RefundStatus.Refunded;
+      }
+
+      const charge = await client.query(
+        'SELECT kind, guest_email, amount FROM charges WHERE request_id = $1 FOR UPDATE',
+        [chargeRequest]
+      );
+      if (charge.rows.length === 0) {
+        await client.query(
+          `INSERT INTO charges (request_id, reservation_id, guest_email, kind, amount)
+           VALUES ($1, $2, $3, 'void', 0)`,
+          [chargeRequest, reservationId, guestEmail]
+        );
+        await client.query('COMMIT');
+        return RefundStatus.Refunded;
+      }
+      if (charge.rows[0].kind !== 'charge') {
+        await client.query('COMMIT');
+        return RefundStatus.Refunded;
+      }
+
+      const chargeEmail = charge.rows[0].guest_email;
+      const chargeAmount = Number(charge.rows[0].amount);
+      const account = await client.query(
+        'SELECT closed FROM accounts WHERE guest_email = $1 FOR UPDATE',
+        [chargeEmail]
+      );
+      if (account.rowCount !== 1) throw new Error(`Card account ${chargeEmail} does not exist.`);
+      if (account.rows[0].closed) {
+        await client.query('ROLLBACK');
+        return RefundStatus.Refused;
+      }
+
+      await client.query(
+        'UPDATE accounts SET balance = balance + $1 WHERE guest_email = $2',
+        [chargeAmount, chargeEmail]
+      );
+      await client.query(
+        `INSERT INTO charges (request_id, reservation_id, guest_email, kind, amount)
+         VALUES ($1, $2, $3, 'refund', $4)`,
+        [requestId, reservationId, chargeEmail, chargeAmount]
+      );
+      await client.query('COMMIT');
+      return RefundStatus.Refunded;
+    } catch (error) {
+      broken = isConnectionError(error);
+      if (client) await client.query('ROLLBACK').catch(() => { broken = true; });
+      if (error?.code === '23505') {
+        const recorded = await this.#findKind(requestId, client);
+        if (recorded === 'refund' || recorded === 'void') return RefundStatus.Refunded;
+        const recordedCharge = await this.#findKind(chargeRequest, client);
+        if (recordedCharge) return RefundStatus.Unavailable;
+      }
+      if (isConnectionError(error)) return RefundStatus.Unavailable;
+      throw error;
+    } finally {
+      if (client) client.release(broken);
+    }
+  }
+
+  async #findKind(requestId, client = this.#pool) {
+    const { rows } = await client.query(
+      'SELECT kind FROM charges WHERE request_id = $1',
+      [requestId]
+    );
+    return rows[0]?.kind ?? null;
   }
 }

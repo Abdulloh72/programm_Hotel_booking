@@ -1,5 +1,7 @@
 # Ikki ma’lumotlar bazasi: commit, tayyor tranzaksiyalar va tiklash
 
+> P12b tarixiy mashq. Joriy ilova ikki bosqichli commitni ishlatmaydi; P12c’dagi saga va kompensatsiya uchun [ADR-008](./adr-008-sagas-and-one-database.md) hamda [saga-trace](./saga-trace.md) ga qarang.
+
 Mehmonxona bazasida bronlar, to‘lovlar bazasida esa hisob qoldiqlari va to‘lovlar saqlanadi. Bular alohida PostgreSQL serverlari; bir server ikkinchi serverdagi tranzaksiyani commit qila olmaydi.
 
 ## Alohida commitlar keltirib chiqaradigan nomuvofiqlik

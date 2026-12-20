@@ -1,7 +1,8 @@
 // src/reservations/booking.js
 import { Confirmation } from '../notifications/index.js';
 import { DEPOSIT_PER_NIGHT_EUR, PaymentStatus } from '../payments/index.js';
-import { Reservation } from './domain.js';
+import { Reservation, ReservationStatus } from './domain.js';
+import { advance, compare, Comparison, counterOf } from './versions.js';
 
 // A pause that lets other requests run while this one waits.
 const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
@@ -22,12 +23,13 @@ export class BookingResult {
 
 // Owns the booking rule. Uses only the public contracts of Rooms, Payments, and Notifications.
 export class BookingService {
-  constructor(rooms, store, payments, notifications, slowStepMs = 0) {
+  constructor(rooms, store, payments, notifications, slowStepMs = 0, frontDesk = { inService: () => true }) {
     this.rooms         = rooms;
     this.store         = store;
     this.payments      = payments;
     this.notifications = notifications;
     this.slowStepMs    = slowStepMs;
+    this.frontDesk     = frontDesk;
   }
 
   findFreeRooms(stay) {
@@ -35,46 +37,102 @@ export class BookingService {
       ? this.rooms
       : (typeof this.rooms?.all === 'function' ? this.rooms.all() : []);
 
-    if (rooms instanceof Promise) {
-      return (async () => {
-        const resolvedRooms = await rooms;
-        const free = [];
-        for (const room of resolvedRooms) {
-          const overlap = await this.store.hasOverlap(room, stay);
-          if (!overlap) free.push(room);
+    const filterFree = resolvedRooms => {
+      const checks = resolvedRooms.map(room => {
+        const inService = this.frontDesk.inService(room);
+        const overlap = this.store.hasOverlap(room, stay);
+        if (inService instanceof Promise || overlap instanceof Promise) {
+          return Promise.all([inService, overlap]).then(
+            ([serviceable, occupied]) => serviceable && !occupied
+          );
         }
-        return free;
-      })();
-    }
-
-    if (rooms.length > 0) {
-      const firstOverlap = this.store.hasOverlap(rooms[0], stay);
-      if (firstOverlap instanceof Promise) {
-        return (async () => {
-          const free = [];
-          if (!(await firstOverlap)) free.push(rooms[0]);
-          for (let i = 1; i < rooms.length; i++) {
-            const overlap = await this.store.hasOverlap(rooms[i], stay);
-            if (!overlap) free.push(rooms[i]);
-          }
-          return free;
-        })();
+        return inService && !overlap;
+      });
+      if (checks.some(check => check instanceof Promise)) {
+        return Promise.all(checks).then(results =>
+          resolvedRooms.filter((_room, index) => results[index])
+        );
       }
-      const free = [];
-      if (!firstOverlap) free.push(rooms[0]);
-      for (let i = 1; i < rooms.length; i++) {
-        if (!this.store.hasOverlap(rooms[i], stay)) {
-          free.push(rooms[i]);
-        }
-      }
-      return free;
-    }
+      return resolvedRooms.filter((_room, index) => checks[index]);
+    };
 
-    return [];
+    return rooms instanceof Promise
+      ? rooms.then(filterFree)
+      : filterFree(rooms);
   }
 
   findReservation(reservationId) {
     return this.store.find(reservationId);
+  }
+
+  async hold(guest, room, stay) {
+    if (!stay.isValid()) return new BookingResult('InvalidDates');
+    if (!(await this.frontDesk.inService(room, { lock: true })) || await this.store.hasOverlap(room, stay)) {
+      return new BookingResult('Unavailable');
+    }
+    if (this.slowStepMs > 0) await wait(this.slowStepMs);
+    const reservationId = await this.store.nextReservationId();
+    const reservation = new Reservation(reservationId, guest, room, stay, ReservationStatus.PENDING);
+    if (!(await this.store.save(reservation))) return new BookingResult('Unavailable');
+    return new BookingResult('Held', reservationId);
+  }
+
+  async canConfirm(reservationId) {
+    const reservation = await this.store.find(reservationId);
+    return Boolean(
+      reservation &&
+      reservation.status === ReservationStatus.PENDING &&
+      await this.frontDesk.inService(reservation.room, { lock: true })
+    );
+  }
+
+  async confirm(reservationId) {
+    const reservation = await this.store.find(reservationId);
+    if (!reservation || !reservation.confirm()) {
+      throw new Error(`There is no held reservation ${reservationId} to confirm.`);
+    }
+    if (!(await this.store.save(reservation))) {
+      throw new Error(`Could not confirm reservation ${reservationId}.`);
+    }
+    await this.notifications.sendConfirmation(new Confirmation(
+      reservation.id,
+      reservation.guest.email,
+      reservation.room.number ?? reservation.room.id,
+      reservation.stay.checkIn,
+      reservation.stay.checkOut
+    ));
+  }
+
+  async release(reservationId) {
+    const reservation = await this.store.find(reservationId);
+    if (!reservation || !reservation.release()) return false;
+    return this.store.save(reservation);
+  }
+
+  async editSpecialRequest(reservationId, text, basedOn) {
+    const current = await this.store.lockSpecialRequest(reservationId);
+    if (!current || current.status !== ReservationStatus.CONFIRMED) {
+      return { outcome: 'NotFound' };
+    }
+    if (counterOf(basedOn, 'A') > counterOf(current.version, 'A')) {
+      return { outcome: 'Ahead' };
+    }
+    const comparison = compare(basedOn, current.version);
+    if (comparison === Comparison.Same || comparison === Comparison.Newer) {
+      const version = advance(basedOn, current.version);
+      if (!(await this.store.writeSpecialRequest(reservationId, text, version))) {
+        throw new Error(`Could not save special request for reservation ${reservationId}.`);
+      }
+      return { outcome: 'Applied', text, version };
+    }
+    if (comparison === Comparison.Older) {
+      if (current.text === text) {
+        return { outcome: 'Applied', text: current.text, version: current.version };
+      }
+      return { outcome: 'Stale' };
+    }
+    await this.store.keepClash(reservationId, current, text, basedOn);
+    return { outcome: 'Clash' };
   }
 
   reserve(guest, room, stay) {
@@ -120,6 +178,7 @@ export class BookingService {
     if (payment === PaymentStatus.UNAVAILABLE) {
       return new BookingResult('PaymentsUnavailable');
     }
+    reservation.confirm();
     const saved = this.store.save(reservation);
     if (saved === false) {
       return new BookingResult('Unavailable');
@@ -164,6 +223,7 @@ export class BookingService {
     if (payment === PaymentStatus.UNAVAILABLE) {
       return new BookingResult('PaymentsUnavailable');
     }
+    reservation.confirm();
     const savePromise = this.store.save(reservation);
     const saved = savePromise instanceof Promise ? await savePromise : savePromise;
     if (saved === false) {

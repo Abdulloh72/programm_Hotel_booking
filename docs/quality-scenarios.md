@@ -93,3 +93,15 @@
 | Response | System answers all searches while minimising unnecessary computation and query load |
 | Measure | At least 20% fewer watt-hours per 1,000 completed searches |
 | Checked in | P08 (cache) and P24 (energy measurement) |
+
+## S7 · Release independence: an email change does not restart bookings
+
+| Part | S7 |
+|---|---|
+| Source | The hotel's marketing team |
+| Stimulus | Changes the wording of the confirmation email |
+| Environment | Every week, while guests are booking |
+| Artifact | The Notifications module and the program that runs it |
+| Response | The new email is live the same day; the booking API keeps answering |
+| Measure | 0 restarts of the booking API for an email change |
+| Checked in | P13 (scored), P17 (built) |

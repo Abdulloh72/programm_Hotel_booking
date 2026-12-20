@@ -28,31 +28,51 @@ export class Guest {
 }
 
 export const ReservationStatus = Object.freeze({
+  PENDING: 'Pending',
   CONFIRMED: 'Confirmed',
   CANCELLED: 'Cancelled',
 });
 
+export const HOLDS_THE_ROOM = Object.freeze([
+  ReservationStatus.PENDING,
+  ReservationStatus.CONFIRMED,
+]);
+
 export class Reservation {
-  constructor(id, guest, room, stay, status = ReservationStatus.CONFIRMED) {
+  constructor(id, guest, room, stay, status = ReservationStatus.PENDING) {
     this.id     = id;
     this.guest  = guest;
     this.room   = room;
     this.stay   = stay;
     this.status = status;
+    this.specialRequest = null;
+    this.version = {};
   }
 
   blocks(room, stay) {
     const thisRoomNum = this.room.number ?? this.room.id;
     const targetRoomNum = room.number ?? room.id;
     return (
-      this.status === ReservationStatus.CONFIRMED &&
+      HOLDS_THE_ROOM.includes(this.status) &&
       thisRoomNum === targetRoomNum &&
       this.stay.overlaps(stay)
     );
   }
 
+  confirm() {
+    if (this.status !== ReservationStatus.PENDING) return false;
+    this.status = ReservationStatus.CONFIRMED;
+    return true;
+  }
+
+  release() {
+    if (this.status !== ReservationStatus.PENDING) return false;
+    this.status = ReservationStatus.CANCELLED;
+    return true;
+  }
+
   cancel() {
-    if (this.status === ReservationStatus.CANCELLED) return false;
+    if (this.status !== ReservationStatus.CONFIRMED) return false;
     this.status = ReservationStatus.CANCELLED;
     return true;
   }

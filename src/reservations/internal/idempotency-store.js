@@ -26,4 +26,10 @@ export class InMemoryIdempotencyStore {
   release(key) {
     this.#keys.delete(key);
   }
+
+  releaseFor(reservationId) {
+    for (const [key, stored] of this.#keys) {
+      if (stored.reservationId === reservationId) this.#keys.delete(key);
+    }
+  }
 }

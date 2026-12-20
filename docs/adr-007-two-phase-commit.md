@@ -2,7 +2,7 @@
 
 ## Holati
 
-Qabul qilingan (P12b)
+P12b tarixiy qarori; P12c’da ADR-008 bilan almashtirilgan. Joriy booking oqimida ishlatilmaydi.
 
 ## Kontekst
 

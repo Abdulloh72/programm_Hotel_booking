@@ -7,6 +7,7 @@ export {
   BookingResult,
   DateRange,
   Guest,
+  HOLDS_THE_ROOM,
   Reservation,
   ReservationStatus,
 } from './domain.js';

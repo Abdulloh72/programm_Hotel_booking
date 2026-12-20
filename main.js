@@ -10,19 +10,20 @@ import { InMemoryReservationStore } from './src/reservations/internal/store.js';
 import { PostgresReservationStore } from './src/reservations/internal/postgres_store.js';
 import { InMemoryIdempotencyStore } from './src/reservations/internal/idempotency-store.js';
 import { PostgresIdempotencyStore } from './src/reservations/internal/postgres-idempotency-store.js';
-import { InMemoryPaymentService } from './src/payments/internal/in-memory.js';
-import { PostgresPaymentService } from './src/payments/internal/postgres.js';
+import { InMemoryPaymentService, InMemoryCardCompany } from './src/payments/internal/in-memory.js';
+import { PostgresCardCompany } from './src/payments/internal/postgres.js';
 import { EmailNotificationSender } from './src/notifications/internal/email.js';
 import { ResilientNotificationSender } from './src/notifications/internal/resilient.js';
+import { OutboxNotificationSender, OutboxRelay, EmailService } from './src/notifications/internal/outbox.js';
+import { RedisStreamBroker } from './src/notifications/internal/broker.js';
+import { InMemoryFrontDesk } from './src/rooms/internal/front-desk.js';
+import { PostgresFrontDesk } from './src/rooms/internal/postgres-front-desk.js';
 import { createServer, Stats, CountingReservationStore } from './src/api.js';
 import { createClient } from 'redis';
 import { AvailabilityCache, RedisKeyValueStore } from './src/api-cache.js';
 import { ReadFrom, ReadYourWrites } from './src/api-reads.js';
-import {
-  PostgresDecisionLog,
-  PostgresPreparedParticipant,
-  TwoPhaseCommit,
-} from './src/two-phase-commit.js';
+import { BookingSaga } from './src/api-saga.js';
+import { InMemorySagaRunStore, PostgresSagaRunStore } from './src/reservations/internal/saga-run-store.js';
 
 const ROOMS = new InMemoryRoomCatalog([
   new Room('R7', 'Standard'),
@@ -94,14 +95,11 @@ async function startServer() {
     fail: process.env.HOTEL_EMAIL_FAIL === 'true',
     delayMs: Number(process.env.HOTEL_EMAIL_DELAY_MS || 0),
   });
-  const notifications = new ResilientNotificationSender(emailSender, {
-    timeoutMs: Number(process.env.HOTEL_EMAIL_TIMEOUT_MS || 2000),
-  });
-
   let roomCatalog;
   let cache = null;
   let unitOfWork;
   let reads;
+  let saga;
   const ownWrites = new ReadYourWrites(
     Date.now,
     Number(process.env.HOTEL_READ_YOUR_WRITES_SECONDS ?? 5)
@@ -114,14 +112,25 @@ async function startServer() {
     ]);
     const reservationStore = new InMemoryReservationStore();
     const keys = new InMemoryIdempotencyStore();
+    const runs = new InMemorySagaRunStore();
+    const frontDesk = new InMemoryFrontDesk();
+    const notifications = new ResilientNotificationSender(emailSender, {
+      timeoutMs: Number(process.env.HOTEL_EMAIL_TIMEOUT_MS || 2000),
+    });
     const service = new BookingService(
       roomCatalog,
       new CountingReservationStore(reservationStore, stats),
       new InMemoryPaymentService(),
       notifications,
-      slowStepMs
+      slowStepMs,
+      frontDesk
     );
     unitOfWork = work => work(service, keys);
+    saga = new BookingSaga(
+      async work => work({ service, keys, runs }),
+      new InMemoryCardCompany(),
+      { roomsChanged: async () => {} }
+    );
     reads = async (wanted, work) => ({
       answer: await work(service),
       from: wanted,
@@ -145,33 +154,6 @@ async function startServer() {
       connectionTimeoutMillis: 2000,
     });
     paymentsPool.on('error', error => console.error('Payments database pool error:', error));
-    const hotelRecoveryPool = new pg.Pool({
-      ...hotelDatabase,
-      max: 2,
-      maxUses: 1,
-      connectionTimeoutMillis: 2000,
-    });
-    const paymentsRecoveryPool = new pg.Pool({
-      host: process.env.PGHOST || 'localhost',
-      port: Number(process.env.HOTEL_PAYMENTS_PORT || 5434),
-      database: 'payments',
-      user: process.env.PGUSER || 'hotel',
-      password: process.env.PGPASSWORD || 'hotel',
-      max: 2,
-      maxUses: 1,
-      connectionTimeoutMillis: 2000,
-    });
-    hotelRecoveryPool.on('error', error => console.error('Hotel recovery pool error:', error));
-    paymentsRecoveryPool.on('error', error => console.error('Payments recovery pool error:', error));
-    const coordinator = new TwoPhaseCommit(
-      new PostgresDecisionLog(hotelRecoveryPool),
-      async () => {
-        if (process.env.HOTEL_CRASH_BETWEEN_PHASES === '1') {
-          console.error('Commit qarori yozildi. COMMIT PREPARED yuborilishidan oldin ilova to‘xtatilmoqda.');
-          process.exit(1);
-        }
-      }
-    );
     roomCatalog = new PostgresRoomCatalog(pool);
     const replica = new pg.Pool({
       host: 'localhost',
@@ -183,74 +165,76 @@ async function startServer() {
     });
     replica.on('error', () => {});
 
-    const redis = await createClient({ socket: { host: 'localhost', port: Number(process.env.HOTEL_REDIS_PORT ?? 6380) } })
+    const cacheRedis = await createClient({
+      socket: {
+        host: process.env.REDIS_HOST || 'localhost',
+        port: Number(process.env.HOTEL_CACHE_PORT || process.env.HOTEL_REDIS_PORT || 6381),
+      },
+    })
       .on('error', error => console.error('Redis error:', error))
       .connect();
-    cache = new AvailabilityCache(new RedisKeyValueStore(redis));
+    cache = new AvailabilityCache(new RedisKeyValueStore(cacheRedis));
 
-    // P11: one explicit transaction per request shared by reservations and idempotency keys.
-    // Commits only when the answer is 2xx; any non-2xx or thrown error rolls back both writes.
-    unitOfWork = async work => {
+    const brokerPublisherRedis = await createClient({
+      disableOfflineQueue: true,
+      socket: { host: process.env.REDIS_HOST || 'localhost', port: Number(process.env.HOTEL_BROKER_PORT || 6380) },
+    })
+      .on('error', error => console.error('Redis broker publisher error:', error))
+      .connect();
+    const brokerConsumerRedis = await createClient({
+      disableOfflineQueue: true,
+      socket: { host: process.env.REDIS_HOST || 'localhost', port: Number(process.env.HOTEL_BROKER_PORT || 6380) },
+    })
+      .on('error', error => console.error('Redis broker consumer error:', error))
+      .connect();
+    const publisher = new RedisStreamBroker(brokerPublisherRedis, 'hotel-relay');
+    const consumer = new RedisStreamBroker(brokerConsumerRedis);
+    const emailPool = new pg.Pool({ ...hotelDatabase, max: 2, connectionTimeoutMillis: 2000 });
+    emailPool.on('error', error => console.error('Email database pool error:', error));
+    const relay = new OutboxRelay(pool, publisher);
+    const emailService = new EmailService(emailPool, consumer, emailSender);
+    relay.start();
+    emailService.start();
+
+    const inHotelTransaction = async work => {
       const client = await pool.connect();
-      const payments = new PostgresPaymentService(paymentsPool);
       let broken = false;
       try {
         await client.query('BEGIN');
         const store = new PostgresReservationStore(client, { inTransaction: true });
         const keys = new PostgresIdempotencyStore(client);
+        const runs = new PostgresSagaRunStore(client);
+        const notifications = new OutboxNotificationSender(client);
         const service = new BookingService(
           roomCatalog,
           new CountingReservationStore(store, stats),
-          payments,
+          new InMemoryPaymentService(),
           notifications,
-          slowStepMs
+          slowStepMs,
+          new PostgresFrontDesk(client)
         );
-        let answer = await work(service, keys);
-        if (answer.status === 201 && payments.takenFor) {
-          const reservationId = payments.takenFor;
-          const participants = [
-            new PostgresPreparedParticipant(
-              'booking', reservationId, client, hotelRecoveryPool
-            ),
-            new PostgresPreparedParticipant(
-              'payment', reservationId, payments.transactionClient, paymentsRecoveryPool
-            ),
-          ];
-          const result = await coordinator.commit(reservationId, participants);
-          if (result === 'Aborted') {
-            await client.query('ROLLBACK');
-            answer = {
-              status: 503,
-              body: {
-                title: 'NotBooked',
-                status: 503,
-                detail: 'Bronni commit qilib bo‘lmadi; bron saqlanmadi.',
-              },
-              headers: { 'Content-Type': 'application/problem+json' },
-            };
-          } else if (result === 'CommitPending') {
-            answer = {
-              status: 503,
-              body: {
-                title: 'CommitPending',
-                status: 503,
-                detail: 'Commit qarori yozilgan, ammo bazalardan biri ishni yakunlamadi. Qayta urinishdan oldin qarorlar jurnalini tekshiring.',
-              },
-              headers: { 'Content-Type': 'application/problem+json' },
-            };
-          }
-        } else {
-          await client.query(answer.status >= 200 && answer.status < 300 ? 'COMMIT' : 'ROLLBACK');
-        }
-        return answer;
+        const result = await work({ service, keys, runs });
+        await client.query('COMMIT');
+        return result;
       } catch (error) {
         await client.query('ROLLBACK').catch(() => { broken = true; });
         throw error;
       } finally {
-        await payments.end();
         client.release(broken);
       }
     };
+    unitOfWork = work => inHotelTransaction(({ service, keys }) => work(service, keys));
+
+    const cardCompany = new PostgresCardCompany(paymentsPool);
+    saga = new BookingSaga(inHotelTransaction, cardCompany, {
+      afterCharge: async () => {
+        if (process.env.HOTEL_CRASH_AFTER_CHARGE === '1') {
+          console.error('Deposit charged; stopping before recording the saga step.');
+          process.exit(1);
+        }
+      },
+      roomsChanged: async () => cache.invalidate(),
+    });
 
     const readOn = (database, work) => {
       const store = new PostgresReservationStore(database);
@@ -261,7 +245,9 @@ async function startServer() {
         catalog,
         new CountingReservationStore(store, stats),
         new InMemoryPaymentService(),
-        notifications
+        emailSender,
+        0,
+        new PostgresFrontDesk(database)
       );
       return work(service);
     };
@@ -284,10 +270,25 @@ async function startServer() {
       }
       return { answer: await readOn(pool, work), from: ReadFrom.Primary };
     };
+
+    let recovering = false;
+    const recover = async () => {
+      if (recovering) return;
+      recovering = true;
+      try {
+        await saga.resumeUnfinished();
+      } catch (error) {
+        console.error('Saga recovery failed; it will retry:', error);
+      } finally {
+        recovering = false;
+      }
+    };
+    void recover();
+    setInterval(recover, 3000);
   }
 
   const server = createServer(unitOfWork, roomCatalog, stats, cache,
-    new InMemoryIdempotencyStore(), reads, ownWrites);
+    new InMemoryIdempotencyStore(), reads, ownWrites, saga);
 
   const PORT = Number(process.env.HOTEL_PORT || process.env.PORT || 5080);
   server.listen(PORT, () => {
