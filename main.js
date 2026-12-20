@@ -14,8 +14,9 @@ import { InMemoryPaymentService, InMemoryCardCompany } from './src/payments/inte
 import { PostgresCardCompany } from './src/payments/internal/postgres.js';
 import { EmailNotificationSender } from './src/notifications/internal/email.js';
 import { ResilientNotificationSender } from './src/notifications/internal/resilient.js';
-import { OutboxNotificationSender, OutboxRelay, EmailService } from './src/notifications/internal/outbox.js';
-import { RedisStreamBroker } from './src/notifications/internal/broker.js';
+import { OutboxNotificationSender, OutboxRelay } from './src/reservations/internal/outbox.js';
+import { EmailService } from './src/notifications/internal/email-service.js';
+import { RedisStreamBroker } from './src/broker.js';
 import { InMemoryFrontDesk } from './src/rooms/internal/front-desk.js';
 import { PostgresFrontDesk } from './src/rooms/internal/postgres-front-desk.js';
 import { createServer, Stats, CountingReservationStore } from './src/api.js';

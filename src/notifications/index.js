@@ -13,3 +13,5 @@ export class Confirmation {
     Object.freeze(this);
   }
 }
+
+export const CONFIRMED_EVENT = 'BookingConfirmed';

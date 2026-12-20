@@ -60,7 +60,9 @@ CREATE TABLE outbox (
 
 CREATE INDEX outbox_unsent ON outbox (note_id) WHERE sent = false;
 
-CREATE TABLE emails (
+CREATE SCHEMA IF NOT EXISTS notifications;
+
+CREATE TABLE notifications.emails (
     note_id bigint PRIMARY KEY,
     reservation_id text NOT NULL,
     sent_at timestamptz NOT NULL DEFAULT now()

@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { handleDelivery, OutboxRelay } from '../src/notifications/internal/outbox.js';
-import { RedisStreamBroker } from '../src/notifications/internal/broker.js';
+import { OutboxRelay } from '../src/reservations/internal/outbox.js';
+import { handleDelivery } from '../src/notifications/internal/email-service.js';
+import { RedisStreamBroker } from '../src/broker.js';
 
 test('email inbox deduplicates a redelivered outbox note', async () => {
   const seen = new Set();

@@ -353,6 +353,23 @@
           </mxGeometry>
         </mxCell>
 
+        <!-- ── P14: Shared Broker & Schemas ── -->
+        <mxCell id="p14_broker" value="&lt;b&gt;Broker client (shared)&lt;/b&gt;&lt;br&gt;src/broker.js"
+                style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;"
+                vertex="1" parent="1">
+          <mxGeometry x="480" y="510" width="180" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="p14_public_db" value="&lt;b&gt;public schema&lt;/b&gt;&lt;br&gt;reservations, outbox"
+                style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=15;fillColor=#dae8fc;strokeColor=#6c8ebf;"
+                vertex="1" parent="1">
+          <mxGeometry x="150" y="510" width="150" height="80" as="geometry"/>
+        </mxCell>
+        <mxCell id="p14_notif_db" value="&lt;b&gt;notifications schema&lt;/b&gt;&lt;br&gt;emails (Only Notifications touches)"
+                style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=15;fillColor=#d5e8d4;strokeColor=#b85450;strokeWidth=2;"
+                vertex="1" parent="1">
+          <mxGeometry x="810" y="510" width="190" height="80" as="geometry"/>
+        </mxCell>
+
       </root>
     </mxGraphModel>
   </diagram>

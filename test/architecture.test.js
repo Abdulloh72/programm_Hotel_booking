@@ -110,3 +110,61 @@ test('Payments and Notifications do not depend on Reservations', () => {
     `Border violation: Payments and Notifications must never depend on Reservations:\n${violations.join('\n')}`
   );
 });
+
+const TABLE_REGEX = /\b(?:FROM|INTO|UPDATE|JOIN)\s+([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)/g;
+
+function collectJsFiles(dir) {
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) results.push(...collectJsFiles(full));
+    else if (entry.name.endsWith('.js')) results.push(full);
+  }
+  return results;
+}
+
+function tablesIn(filePath) {
+  const content = fs.readFileSync(filePath, 'utf8');
+  return [...content.matchAll(TABLE_REGEX)].map((m) => m[1]);
+}
+
+function ownedByNotifications(table) {
+  return table.startsWith('notifications.') || table === 'emails';
+}
+
+test('Only Notifications touches notifications.emails', () => {
+  const srcRoot = path.resolve(process.cwd(), 'src');
+  const notifRoot = path.resolve(srcRoot, 'notifications');
+  const reaches = [];
+
+  for (const file of collectJsFiles(srcRoot)) {
+    if (file.startsWith(notifRoot)) continue;
+    for (const table of tablesIn(file)) {
+      if (ownedByNotifications(table)) {
+        reaches.push(`${path.relative(srcRoot, file)} touches ${table}`);
+      }
+    }
+  }
+
+  assert.deepStrictEqual(reaches, [], 'Only Notifications may touch notifications.emails');
+});
+
+test('Notifications touches only its own schema', () => {
+  const srcRoot = path.resolve(process.cwd(), 'src');
+  const notifRoot = path.resolve(srcRoot, 'notifications');
+  const reaches = [];
+
+  for (const file of collectJsFiles(notifRoot)) {
+    for (const table of tablesIn(file)) {
+      if (!table.startsWith('notifications.')) {
+        reaches.push(`${path.relative(srcRoot, file)} touches ${table}`);
+      }
+    }
+  }
+
+  assert.deepStrictEqual(
+    reaches,
+    [],
+    'Notifications may touch only tables in the notifications schema'
+  );
+});
